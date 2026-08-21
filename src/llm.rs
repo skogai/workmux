@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, anyhow};
 use regex::Regex;
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::io::{ErrorKind, Write};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::OnceLock;
 
 const DEFAULT_SYSTEM_PROMPT: &str = r#"Generate a short, valid git branch name (kebab-case) based on the user's input.
@@ -28,7 +28,7 @@ pub fn generate_branch_name(
     let raw = run_generator_command(command, model, &full_prompt)?;
     tracing::info!(raw_output = raw.trim(), "raw output from generator");
 
-    let branch_name = sanitize_branch_name(raw.trim());
+    let branch_name = sanitize_branch_name(raw.trim())?;
     tracing::info!(branch_name = branch_name, "sanitized branch name");
 
     if branch_name.is_empty() {
@@ -50,6 +50,18 @@ fn run_generator_command(
     match command.map(str::trim).filter(|s| !s.is_empty()) {
         Some("llm") | None => run_llm_command(model, full_prompt),
         Some(cmdline) => run_custom_command(cmdline, full_prompt),
+    }
+}
+
+fn write_prompt(stdin: Option<ChildStdin>, full_prompt: &str) -> Result<()> {
+    let Some(mut stdin) = stdin else {
+        return Ok(());
+    };
+
+    match stdin.write_all(full_prompt.as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -82,9 +94,7 @@ fn run_custom_command(cmdline: &str, full_prompt: &str) -> Result<String> {
         .spawn()
         .with_context(|| format!("Failed to execute custom command '{}'", program))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(full_prompt.as_bytes())?;
-    }
+    write_prompt(child.stdin.take(), full_prompt)?;
 
     let output = child.wait_with_output()?;
 
@@ -127,9 +137,7 @@ fn run_llm_command(model: Option<&str>, full_prompt: &str) -> Result<String> {
         .spawn()
         .context("Failed to run 'llm' command. Is it installed? (pipx install llm)")?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(full_prompt.as_bytes())?;
-    }
+    write_prompt(child.stdin.take(), full_prompt)?;
 
     let output = child.wait_with_output()?;
 
@@ -152,7 +160,7 @@ fn strip_ansi(s: &str) -> String {
     re.replace_all(s, "").into_owned()
 }
 
-fn sanitize_branch_name(raw: &str) -> String {
+fn sanitize_branch_name(raw: &str) -> Result<String> {
     // Strip ANSI escape sequences (some CLIs emit colors even when piped)
     let stripped = strip_ansi(raw);
 
@@ -165,65 +173,91 @@ fn sanitize_branch_name(raw: &str) -> String {
         .unwrap_or("")
         .trim();
 
-    // Use slug to ensure valid format
-    slug::slugify(cleaned)
+    if cleaned.is_empty() {
+        return Ok(String::new());
+    }
+
+    if crate::git::is_valid_branch_name(cleaned)? {
+        return Ok(cleaned.to_string());
+    }
+
+    Ok(slug::slugify(cleaned))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn sanitize(raw: &str) -> String {
+        sanitize_branch_name(raw).unwrap()
+    }
+
     #[test]
     fn sanitize_branch_name_simple() {
-        assert_eq!(sanitize_branch_name("add-user-auth"), "add-user-auth");
+        assert_eq!(sanitize("add-user-auth"), "add-user-auth");
+    }
+
+    #[test]
+    fn sanitize_branch_name_preserves_slashes() {
+        assert_eq!(sanitize("fix/issue-123"), "fix/issue-123");
+        assert_eq!(sanitize("feat/search/ui"), "feat/search/ui");
+    }
+
+    #[test]
+    fn sanitize_branch_name_preserves_valid_git_characters() {
+        assert_eq!(sanitize("Feature_Name"), "Feature_Name");
+    }
+
+    #[test]
+    fn sanitize_branch_name_slugifies_invalid_ref() {
+        assert_eq!(sanitize("fix//issue-123"), "fix-issue-123");
+    }
+
+    #[test]
+    fn sanitize_branch_name_preserves_slashes_in_code_block() {
+        assert_eq!(sanitize("```\nfix/issue-123\n```"), "fix/issue-123");
     }
 
     #[test]
     fn sanitize_branch_name_with_backticks() {
-        assert_eq!(sanitize_branch_name("`add-user-auth`"), "add-user-auth");
+        assert_eq!(sanitize("`add-user-auth`"), "add-user-auth");
     }
 
     #[test]
     fn sanitize_branch_name_with_triple_backticks() {
-        assert_eq!(
-            sanitize_branch_name("```\nadd-user-auth\n```"),
-            "add-user-auth"
-        );
+        assert_eq!(sanitize("```\nadd-user-auth\n```"), "add-user-auth");
     }
 
     #[test]
     fn sanitize_branch_name_multiline() {
-        assert_eq!(
-            sanitize_branch_name("add-user-auth\nsome explanation"),
-            "add-user-auth"
-        );
+        assert_eq!(sanitize("add-user-auth\nsome explanation"), "add-user-auth");
     }
 
     #[test]
     fn sanitize_branch_name_with_spaces() {
-        assert_eq!(sanitize_branch_name("add user auth"), "add-user-auth");
+        assert_eq!(sanitize("add user auth"), "add-user-auth");
     }
 
     #[test]
     fn sanitize_branch_name_with_special_chars() {
-        assert_eq!(sanitize_branch_name("Add User Auth!"), "add-user-auth");
+        assert_eq!(sanitize("Add User Auth!"), "add-user-auth");
     }
 
     #[test]
     fn sanitize_branch_name_empty() {
-        assert_eq!(sanitize_branch_name(""), "");
+        assert_eq!(sanitize(""), "");
     }
 
     #[test]
     fn sanitize_branch_name_whitespace_only() {
-        assert_eq!(sanitize_branch_name("   "), "");
+        assert_eq!(sanitize("   "), "");
     }
 
     #[test]
     fn sanitize_branch_name_strips_ansi_escapes() {
         // kiro-cli emits colored output with a bell character even when piped
         assert_eq!(
-            sanitize_branch_name("\x1b[38;5;141m> \x1b[0minvestigate-zero-report-slow-loading\x07"),
+            sanitize("\x1b[38;5;141m> \x1b[0minvestigate-zero-report-slow-loading\x07"),
             "investigate-zero-report-slow-loading"
         );
     }
@@ -232,7 +266,7 @@ mod tests {
     fn sanitize_branch_name_plain_after_ansi_fix() {
         // When the CLI stops emitting ANSI, stripping is a no-op
         assert_eq!(
-            sanitize_branch_name("investigate-zero-report-slow-loading"),
+            sanitize("investigate-zero-report-slow-loading"),
             "investigate-zero-report-slow-loading"
         );
     }
@@ -287,6 +321,13 @@ mod tests {
                 err
             );
         }
+    }
+
+    #[test]
+    fn custom_command_can_exit_without_reading_prompt() {
+        let prompt = "x".repeat(1024 * 1024);
+        let output = run_custom_command("sh -c 'printf \"fix/issue-123\\n\"'", &prompt).unwrap();
+        assert_eq!(output, "fix/issue-123\n");
     }
 
     #[test]

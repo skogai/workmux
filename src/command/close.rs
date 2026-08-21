@@ -16,7 +16,7 @@ pub fn run(name: Option<&str>) -> Result<()> {
     // Resolve the handle first. When the user passes a branch name that differs
     // from the worktree directory name, find_worktree resolves through both handle
     // and branch lookups, then we extract the true handle from the path basename.
-    let resolved_handle = match name {
+    let (resolved_handle, worktree_path) = match name {
         Some(n) => {
             let (path, _branch) = git::find_worktree(n).map_err(|_| {
                 anyhow!(
@@ -24,12 +24,18 @@ pub fn run(name: Option<&str>) -> Result<()> {
                     n
                 )
             })?;
-            path.file_name()
+            let handle = path
+                .file_name()
                 .ok_or_else(|| anyhow!("Invalid worktree path: no directory name"))?
                 .to_string_lossy()
-                .to_string()
+                .to_string();
+            (handle, path)
         }
-        None => super::resolve_name(None)?,
+        None => {
+            let handle = super::resolve_name(None)?;
+            let (path, _branch) = git::find_worktree(&handle)?;
+            (handle, path)
+        }
     };
 
     // Determine if this worktree was created as a session or window
@@ -48,7 +54,7 @@ pub fn run(name: Option<&str>) -> Result<()> {
 
     // When no name is provided, prefer the current window/session name
     // This handles duplicate windows/sessions (e.g., wm:feature-2) correctly
-    let (full_target_name, is_current_target) = match name {
+    let (mut full_target_name, mut is_current_target) = match name {
         Some(_) => {
             // Explicit name provided - worktree already validated above
             let target = MuxHandle::new(mux.as_ref(), mode, prefix, &target_name);
@@ -83,10 +89,71 @@ pub fn run(name: Option<&str>) -> Result<()> {
         }
     };
 
+    let window_token = if mode == crate::config::MuxMode::Window && mux.supports_window_ownership()
+    {
+        git::get_worktree_window_token(&resolved_handle)
+    } else {
+        None
+    };
+    let expected_full_window_name = MuxHandle::new(
+        mux.as_ref(),
+        crate::config::MuxMode::Window,
+        prefix,
+        &target_name,
+    )
+    .full_name();
+    let owned_targets = window_token
+        .as_deref()
+        .map(|token| {
+            mux.resolve_owned_window_targets(
+                token,
+                &expected_full_window_name,
+                window_session.as_deref(),
+                &worktree_path,
+            )
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let current_window_id = if mode == crate::config::MuxMode::Window {
+        mux.current_window_id()?
+    } else {
+        None
+    };
+    let owned_target = if name.is_none() {
+        current_window_id.as_deref().and_then(|current_id| {
+            owned_targets
+                .iter()
+                .find(|owned| owned.target.window_id.as_deref() == Some(current_id))
+        })
+    } else {
+        owned_targets
+            .iter()
+            .find(|owned| owned.is_primary)
+            .or_else(|| {
+                owned_targets
+                    .iter()
+                    .find(|owned| owned.target.full_name == full_target_name)
+            })
+    };
+
+    let window_target = if let Some(owned) = owned_target {
+        full_target_name = owned.target.full_name.clone();
+        is_current_target = current_window_id
+            .as_deref()
+            .zip(owned.target.window_id.as_deref())
+            .is_some_and(|(current, target)| current == target);
+        owned.target.clone()
+    } else {
+        WindowTarget::new(full_target_name.clone(), window_session.clone())
+    };
+
     let kind = mode_label(mode);
-    let window_target = WindowTarget::new(full_target_name.clone(), window_session.clone());
     let target_exists = if mode == crate::config::MuxMode::Window {
-        mux.window_target_exists(&window_target)?
+        if window_token.is_some() && window_target.window_id.is_none() {
+            false
+        } else {
+            mux.window_target_exists(&window_target)?
+        }
     } else {
         MuxHandle::exists_full(mux.as_ref(), mode, &full_target_name)?
     };
@@ -125,10 +192,27 @@ pub fn run(name: Option<&str>) -> Result<()> {
 }
 
 fn run_via_rpc(name: &str) -> Result<()> {
-    use crate::sandbox::rpc::{RpcClient, RpcRequest, RpcResponse};
+    let mut client = crate::sandbox::rpc::RpcClient::from_env()?;
+    run_via_rpc_impl(name, &mut client)
+}
+
+#[cfg(test)]
+fn run_sandbox_guest_with_client(
+    name: Option<&str>,
+    cwd: &std::path::Path,
+    client: &mut crate::sandbox::rpc::RpcClient,
+) -> Result<()> {
+    let name_to_close = match name {
+        Some(name) => name.to_string(),
+        None => super::resolve_name_from_path(cwd)?,
+    };
+    run_via_rpc_impl(&name_to_close, client)
+}
+
+fn run_via_rpc_impl(name: &str, client: &mut crate::sandbox::rpc::RpcClient) -> Result<()> {
+    use crate::sandbox::rpc::{RpcRequest, RpcResponse};
     use std::io::Write;
 
-    let mut client = RpcClient::from_env()?;
     client.send(&RpcRequest::Close {
         name: name.to_string(),
     })?;
@@ -150,95 +234,48 @@ fn run_via_rpc(name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sandbox::rpc::{RpcRequest, RpcResponse};
+    use crate::sandbox::rpc::{RpcClient, RpcRequest, RpcResponse};
     use serde_json::json;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
-    use std::sync::{Mutex, OnceLock};
-
-    fn env_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-    }
-
-    fn set_env(key: &str, value: &str) {
-        unsafe {
-            std::env::set_var(key, value);
-        }
-    }
-
-    fn remove_env(key: &str) {
-        unsafe {
-            std::env::remove_var(key);
-        }
-    }
 
     #[test]
-    fn sandbox_guest_close_sends_rpc_request() {
-        let _guard = env_lock().lock().unwrap();
-        let previous_dir = std::env::current_dir().unwrap();
-        let previous_env: Vec<(&str, Option<std::ffi::OsString>)> = [
-            "WM_SANDBOX_GUEST",
-            "WM_RPC_HOST",
-            "WM_RPC_PORT",
-            "WM_RPC_TOKEN",
-        ]
-        .into_iter()
-        .map(|key| (key, std::env::var_os(key)))
-        .collect();
+    fn sandbox_guest_close_sends_rpc_request() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let token = "close-test-token";
+        let server = std::thread::spawn(move || -> Result<String> {
+            let (stream, _) = listener.accept()?;
+            let mut reader = BufReader::new(stream.try_clone()?);
+            let mut writer = stream;
 
-        let result = (|| -> Result<()> {
-            let listener = TcpListener::bind("127.0.0.1:0")?;
-            let port = listener.local_addr()?.port();
-            let token = "close-test-token";
-            let server = std::thread::spawn(move || -> Result<String> {
-                let (stream, _) = listener.accept()?;
-                let mut reader = BufReader::new(stream.try_clone()?);
-                let mut writer = stream;
+            let mut auth_line = String::new();
+            reader.read_line(&mut auth_line)?;
+            let auth: serde_json::Value = serde_json::from_str(auth_line.trim())?;
+            assert_eq!(auth["token"], json!(token));
 
-                let mut auth_line = String::new();
-                reader.read_line(&mut auth_line)?;
-                let auth: serde_json::Value = serde_json::from_str(auth_line.trim())?;
-                assert_eq!(auth["token"], json!(token));
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line)?;
+            let request: RpcRequest = serde_json::from_str(request_line.trim())?;
+            let name = match request {
+                RpcRequest::Close { name } => name,
+                other => panic!("Expected Close request, got {:?}", other),
+            };
 
-                let mut request_line = String::new();
-                reader.read_line(&mut request_line)?;
-                let request: RpcRequest = serde_json::from_str(request_line.trim())?;
-                let name = match request {
-                    RpcRequest::Close { name } => name,
-                    other => panic!("Expected Close request, got {:?}", other),
-                };
+            let mut response = serde_json::to_string(&RpcResponse::Ok)?;
+            response.push('\n');
+            writer.write_all(response.as_bytes())?;
+            Ok(name)
+        });
 
-                let mut response = serde_json::to_string(&RpcResponse::Ok)?;
-                response.push('\n');
-                writer.write_all(response.as_bytes())?;
-                Ok(name)
-            });
+        let tmp = tempfile::tempdir()?;
+        let worktree_dir = tmp.path().join("repo__worktrees").join("feature-x");
+        std::fs::create_dir_all(&worktree_dir)?;
 
-            let tmp = tempfile::tempdir()?;
-            let worktree_dir = tmp.path().join("repo__worktrees").join("feature-x");
-            std::fs::create_dir_all(&worktree_dir)?;
-            std::env::set_current_dir(&worktree_dir)?;
-
-            set_env("WM_SANDBOX_GUEST", "1");
-            set_env("WM_RPC_HOST", "127.0.0.1");
-            set_env("WM_RPC_PORT", &port.to_string());
-            set_env("WM_RPC_TOKEN", token);
-
-            run(None)?;
-            let name = server.join().unwrap()?;
-            assert_eq!(name, "feature-x");
-            Ok(())
-        })();
-
-        std::env::set_current_dir(previous_dir).unwrap();
-        for (key, value) in previous_env {
-            match value {
-                Some(value) => unsafe { std::env::set_var(key, value) },
-                None => remove_env(key),
-            }
-        }
-
-        result.unwrap();
+        let mut client = RpcClient::connect("127.0.0.1", port, token)?;
+        run_sandbox_guest_with_client(None, &worktree_dir, &mut client)?;
+        let name = server.join().unwrap()?;
+        assert_eq!(name, "feature-x");
+        Ok(())
     }
 }

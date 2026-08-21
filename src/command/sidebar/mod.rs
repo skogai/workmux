@@ -30,10 +30,9 @@ mod snapshot;
 mod template;
 mod ui;
 
-use anyhow::{Result, anyhow};
-
 use crate::cmd::Cmd;
 use crate::config::SidebarPosition;
+use anyhow::{Result, anyhow, bail};
 
 use self::daemon_ctrl::{ensure_daemon_running, kill_daemon, signal_daemon};
 use self::hooks::{install_hooks, remove_hooks};
@@ -45,6 +44,7 @@ use self::panes::{
 const SIDEBAR_ROLE_VALUE: &str = "sidebar";
 const MIN_WIDTH: u16 = 25;
 const MAX_WIDTH: u16 = 50;
+const MAX_SANE_WIDTH: u16 = 80;
 const MIN_HEIGHT: u16 = 1;
 const MAX_HEIGHT: u16 = 5;
 
@@ -160,6 +160,26 @@ fn session_opted_out(session_id: &str) -> bool {
 }
 
 /// Get the current tmux session's stable ID (e.g., "$0").
+/// Check whether a window passes the sidebar scope filter.
+///
+/// Returns `true` if the window should be processed, `false` if it should be
+/// skipped.
+fn apply_scope_filter(scope: &SidebarScope, window_id: &str) -> bool {
+    let window_session_id = get_window_session_id(window_id);
+    match scope {
+        SidebarScope::Global => match window_session_id {
+            Some(ref window_sid) if session_opted_out(window_sid) => false,
+            Some(_) => true,
+            None => false,
+        },
+        SidebarScope::Sessions(ids) => {
+            matches!(window_session_id, Some(ref window_sid) if ids.contains(window_sid))
+        }
+        SidebarScope::Off => false,
+    }
+}
+
+/// Get the current tmux session's stable ID (e.g., "$0").
 fn get_current_session_id() -> Result<String> {
     let s = Cmd::new("tmux")
         .args(&["display-message", "-p", "#{session_id}"])
@@ -189,8 +209,11 @@ fn clear_sidebar_globals() {
     }
 }
 
-fn configured_position(config: &crate::config::Config) -> SidebarPosition {
-    config.sidebar.position.unwrap_or_default()
+fn configured_position(
+    config: &crate::config::Config,
+    position: Option<SidebarPosition>,
+) -> SidebarPosition {
+    position.or(config.sidebar.position).unwrap_or_default()
 }
 
 pub(super) fn read_sidebar_position(config: &crate::config::Config) -> SidebarPosition {
@@ -205,7 +228,7 @@ pub(super) fn read_sidebar_position(config: &crate::config::Config) -> SidebarPo
         }
     }
 
-    configured_position(config)
+    configured_position(config, None)
 }
 
 fn set_sidebar_position(position: SidebarPosition) {
@@ -218,27 +241,38 @@ fn set_sidebar_position(position: SidebarPosition) {
         .run();
 }
 
-/// Resolve sidebar width for a given terminal/window width.
-///
-/// If `synced_width` is provided, it takes precedence over config/default.
-/// The result is clamped to ensure the sidebar is at least 10 columns
-/// and leaves at least 20 columns for content panes.
-fn resolve_width_for(config: &crate::config::Config, tw: u16, synced_width: Option<u16>) -> u16 {
-    if let Some(w) = synced_width {
-        let max_w = tw.saturating_sub(10).max(10);
-        return w.clamp(10, max_w);
-    }
-
-    if let Some(ref w) = config.sidebar.width {
-        // Explicit config: respect it, only enforce a minimum of 10
-        return w.resolve(tw).max(10);
-    }
-
-    // Default: 10% of terminal, clamped to [MIN_WIDTH, MAX_WIDTH]
+fn default_width_for(tw: u16) -> u16 {
     if tw == 0 {
         return MIN_WIDTH;
     }
     (tw * 10 / 100).clamp(MIN_WIDTH, MAX_WIDTH)
+}
+
+pub(super) fn width_exceeds_defensive_max(width: u16) -> bool {
+    width > MAX_SANE_WIDTH
+}
+
+/// Resolve sidebar width for a given terminal/window width.
+///
+/// Priority: explicit config > synced (persisted resize) > default (10%).
+fn resolve_width_for(config: &crate::config::Config, tw: u16, synced_width: Option<u16>) -> u16 {
+    if let Some(ref w) = config.sidebar.width {
+        let width = w.resolve(tw).max(10);
+        return if width_exceeds_defensive_max(width) {
+            default_width_for(tw)
+        } else {
+            width
+        };
+    }
+
+    if let Some(w) = synced_width
+        && !width_exceeds_defensive_max(w)
+    {
+        let max_w = tw.saturating_sub(10).max(10);
+        return w.clamp(10, max_w);
+    }
+
+    default_width_for(tw)
 }
 
 fn resolve_height_for(config: &crate::config::Config, th: u16, synced_height: Option<u16>) -> u16 {
@@ -391,11 +425,14 @@ pub(super) fn reflow_all_sidebars_except(exclude_window_id: &str) {
 /// Reflow sidebar layouts in all windows. Called by the window-resized hook
 /// so inactive windows get their sidebar widths corrected without waiting for
 /// the user to visit them.
-pub fn reflow_all() -> Result<()> {
-    reflow_all_to_window_extent(None)
+pub fn reflow_all(exclude_window: Option<&str>) -> Result<()> {
+    reflow_all_to_window_extent(None, exclude_window)
 }
 
-pub(super) fn reflow_all_to_window_extent(window_extent: Option<u16>) -> Result<()> {
+pub(super) fn reflow_all_to_window_extent(
+    window_extent: Option<u16>,
+    exclude_window: Option<&str>,
+) -> Result<()> {
     let scope = current_scope();
     if matches!(scope, SidebarScope::Off) {
         return Ok(());
@@ -407,19 +444,13 @@ pub(super) fn reflow_all_to_window_extent(window_extent: Option<u16>) -> Result<
     let synced_height = read_sidebar_height();
 
     for (window_id, pane_id) in panes::list_sidebar_panes() {
+        if exclude_window.is_some_and(|ex| ex == window_id) {
+            continue;
+        }
+
         // Scope filter
-        let window_session_id = get_window_session_id(&window_id);
-        match &scope {
-            SidebarScope::Global => match window_session_id {
-                Some(ref sid) if session_opted_out(sid) => continue,
-                Some(_) => {}
-                None => continue,
-            },
-            SidebarScope::Sessions(ids) => match window_session_id {
-                Some(ref sid) if ids.contains(sid) => {}
-                _ => continue,
-            },
-            SidebarScope::Off => continue,
+        if !apply_scope_filter(&scope, &window_id) {
+            continue;
         }
 
         let format = match position {
@@ -456,7 +487,7 @@ pub(super) fn reflow_all_to_window_extent(window_extent: Option<u16>) -> Result<
 }
 
 /// Toggle the sidebar globally across all tmux windows.
-pub fn toggle() -> Result<()> {
+pub fn toggle(position: Option<SidebarPosition>) -> Result<()> {
     let config = crate::config::Config::load(None)?;
 
     if std::env::var("TMUX").is_err() {
@@ -496,7 +527,7 @@ pub fn toggle() -> Result<()> {
     Cmd::new("tmux")
         .args(&["set-option", "-g", "@workmux_sidebar_enabled", "1"])
         .run()?;
-    let position = configured_position(&config);
+    let position = configured_position(&config, position);
     set_sidebar_position(position);
     set_scope(&SidebarScope::Global);
 
@@ -510,7 +541,7 @@ pub fn toggle() -> Result<()> {
 }
 
 /// Toggle the sidebar for the current tmux session only.
-pub fn toggle_session() -> Result<()> {
+pub fn toggle_session(position: Option<SidebarPosition>) -> Result<()> {
     let config = crate::config::Config::load(None)?;
 
     if std::env::var("TMUX").is_err() {
@@ -566,7 +597,7 @@ pub fn toggle_session() -> Result<()> {
     Cmd::new("tmux")
         .args(&["set-option", "-g", "@workmux_sidebar_enabled", "1"])
         .run()?;
-    let position = configured_position(&config);
+    let position = configured_position(&config, position);
     set_sidebar_position(position);
 
     // Add this session to the scope set
@@ -588,6 +619,23 @@ pub fn toggle_session() -> Result<()> {
     install_hooks()?;
 
     Ok(())
+}
+
+fn get_sidebar_position_and_size(target: &str) -> Result<(SidebarPosition, u16)> {
+    let config = crate::config::Config::load(None).unwrap_or_default();
+    let position = read_sidebar_position(&config);
+    let format = match position {
+        SidebarPosition::Left => "#{window_width}",
+        SidebarPosition::Top => "#{window_height}",
+    };
+    let window_extent: u16 = Cmd::new("tmux")
+        .args(&["display-message", "-t", target, "-p", format])
+        .run_and_capture_stdout()
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    let size = effective_size_for(&config, position, window_extent);
+    Ok((position, size))
 }
 
 /// Resolve window ID from an optional argument, falling back to current window.
@@ -618,18 +666,8 @@ pub fn sync(window_id: Option<&str>) -> Result<()> {
     }
 
     // Session filter: skip windows not in a scoped session (or on lookup failure)
-    let window_session_id = get_window_session_id(&target);
-    match &scope {
-        SidebarScope::Global => match window_session_id {
-            Some(ref window_sid) if session_opted_out(window_sid) => return Ok(()),
-            Some(_) => {}
-            None => return Ok(()),
-        },
-        SidebarScope::Sessions(ids) => match window_session_id {
-            Some(ref window_sid) if ids.contains(window_sid) => {}
-            _ => return Ok(()),
-        },
-        SidebarScope::Off => return Ok(()),
+    if !apply_scope_filter(&scope, &target) {
+        return Ok(());
     }
 
     // Check if this window already has a sidebar
@@ -637,19 +675,7 @@ pub fn sync(window_id: Option<&str>) -> Result<()> {
         return Ok(());
     }
 
-    let config = crate::config::Config::load(None).unwrap_or_default();
-    let position = read_sidebar_position(&config);
-    let format = match position {
-        SidebarPosition::Left => "#{window_width}",
-        SidebarPosition::Top => "#{window_height}",
-    };
-    let window_extent: u16 = Cmd::new("tmux")
-        .args(&["display-message", "-t", &target, "-p", format])
-        .run_and_capture_stdout()
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0);
-    let size = effective_size_for(&config, position, window_extent);
+    let (position, size) = get_sidebar_position_and_size(&target)?;
     create_sidebar_in_window(&target, position, size)?;
 
     Ok(())
@@ -671,18 +697,8 @@ pub fn reflow(window_id: Option<&str>) -> Result<()> {
     }
 
     // Session filter: skip windows not in a scoped session (or on lookup failure)
-    let window_session_id = get_window_session_id(&target);
-    match &scope {
-        SidebarScope::Global => match window_session_id {
-            Some(ref window_sid) if session_opted_out(window_sid) => return Ok(()),
-            Some(_) => {}
-            None => return Ok(()),
-        },
-        SidebarScope::Sessions(ids) => match window_session_id {
-            Some(ref window_sid) if ids.contains(window_sid) => {}
-            _ => return Ok(()),
-        },
-        SidebarScope::Off => return Ok(()),
+    if !apply_scope_filter(&scope, &target) {
+        return Ok(());
     }
 
     // Find the sidebar pane ID in this window
@@ -705,22 +721,15 @@ pub fn reflow(window_id: Option<&str>) -> Result<()> {
         return Ok(());
     };
 
-    let config = crate::config::Config::load(None).unwrap_or_default();
-    let position = read_sidebar_position(&config);
-    let format = match position {
-        SidebarPosition::Left => "#{window_width}",
-        SidebarPosition::Top => "#{window_height}",
-    };
-    let window_extent: u16 = Cmd::new("tmux")
-        .args(&["display-message", "-t", &target, "-p", format])
-        .run_and_capture_stdout()
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0);
-    let size = effective_size_for(&config, position, window_extent);
+    let (position, size) = get_sidebar_position_and_size(&target)?;
 
     layout_tree::reflow_after_sidebar_add(&target, &sidebar_pane_id, position, size);
     Ok(())
+}
+
+/// Request a sidebar refresh if the daemon is running.
+pub(crate) fn request_refresh() {
+    signal_daemon();
 }
 
 /// Run the sidebar daemon (called by the hidden `_sidebar-daemon` command).
@@ -764,7 +773,99 @@ fn compute_nav_target(action: &NavAction, current_idx: Option<usize>, len: usize
     })
 }
 
+fn pane_window_ids() -> std::collections::HashMap<String, String> {
+    Cmd::new("tmux")
+        .args(&["list-panes", "-a", "-F", "#{pane_id}\t#{window_id}"])
+        .run_and_capture_stdout()
+        .ok()
+        .map(|output| {
+            output
+                .lines()
+                .filter_map(|line| {
+                    let (pane_id, window_id) = line.split_once('\t')?;
+                    Some((pane_id.to_string(), window_id.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn pane_session_ids() -> std::collections::HashMap<String, String> {
+    Cmd::new("tmux")
+        .args(&["list-panes", "-a", "-F", "#{pane_id}\t#{session_name}"])
+        .run_and_capture_stdout()
+        .ok()
+        .map(|output| {
+            output
+                .lines()
+                .filter_map(|line| {
+                    let (pane_id, session_name) = line.split_once('\t')?;
+                    Some((pane_id.to_string(), session_name.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_sidebar_filter_mode(raw: &str) -> Result<app::SidebarFilterMode> {
+    match raw.trim().to_lowercase().as_str() {
+        "none" | "all" => Ok(app::SidebarFilterMode::None),
+        "session" | "project" => Ok(app::SidebarFilterMode::Session),
+        other => bail!("invalid sidebar filter mode {other:?}; expected none or session"),
+    }
+}
+
+fn read_sidebar_filter_mode() -> app::SidebarFilterMode {
+    if let Ok(output) = Cmd::new("tmux")
+        .args(&["show-option", "-gqv", "@workmux_sidebar_filter"])
+        .run_and_capture_stdout()
+    {
+        let trimmed = output.trim();
+        if !trimmed.is_empty() {
+            return parse_sidebar_filter_mode(trimmed).unwrap_or_default();
+        }
+    }
+
+    if let Ok(store) = crate::state::StateStore::new()
+        && let Ok(settings) = store.load_settings()
+        && let Some(ref mode) = settings.sidebar_filter
+    {
+        return parse_sidebar_filter_mode(mode).unwrap_or_default();
+    }
+
+    app::SidebarFilterMode::default()
+}
+
+fn current_listed_window_pane<'a>(
+    panes: &'a [&str],
+    current_pane_id: &'a str,
+    current_window_id: &str,
+    pane_window_ids: &std::collections::HashMap<String, String>,
+) -> Option<&'a str> {
+    if panes.contains(&current_pane_id) {
+        return Some(current_pane_id);
+    }
+
+    panes.iter().copied().find(|pane_id| {
+        pane_window_ids
+            .get(*pane_id)
+            .is_some_and(|window_id| window_id == current_window_id)
+    })
+}
+
+fn navigation_anchor_pane<'a>(
+    panes: &'a [&str],
+    current_pane_id: &'a str,
+    current_window_id: &str,
+    pane_window_ids: &std::collections::HashMap<String, String>,
+) -> Option<&'a str> {
+    current_listed_window_pane(panes, current_pane_id, current_window_id, pane_window_ids)
+        .or(Some(current_pane_id).filter(|pane_id| panes.contains(pane_id)))
+}
+
 /// Navigate to an agent by reading the daemon's ordered agent list from tmux.
+/// Respects the sidebar filter mode: when set to "session", only navigates
+/// among agents in the current tmux session.
 pub fn navigate(action: NavAction) -> Result<()> {
     if std::env::var("TMUX").is_err() {
         return Err(anyhow!("Sidebar requires tmux"));
@@ -781,20 +882,48 @@ pub fn navigate(action: NavAction) -> Result<()> {
     }
 
     // Parse space-separated pane IDs
-    let panes: Vec<&str> = agents_str.split_whitespace().collect();
+    let mut panes: Vec<&str> = agents_str.split_whitespace().collect();
 
     if panes.is_empty() {
         anyhow::bail!("no sidebar agents found");
     }
 
-    // Find current agent by active pane ID
+    // Find current pane/window context
     let current_pane_id = Cmd::new("tmux")
         .args(&["display-message", "-p", "#{pane_id}"])
         .run_and_capture_stdout()
         .unwrap_or_default();
     let current_pane_id = current_pane_id.trim();
+    let current_window_id = Cmd::new("tmux")
+        .args(&["display-message", "-p", "#{window_id}"])
+        .run_and_capture_stdout()
+        .unwrap_or_default();
+    let current_window_id = current_window_id.trim();
+    let pane_window_ids = pane_window_ids();
+    let pane_session_ids = pane_session_ids();
+    let current_session = Cmd::new("tmux")
+        .args(&["display-message", "-p", "#{session_name}"])
+        .run_and_capture_stdout()
+        .unwrap_or_default();
+    let current_session = current_session.trim();
 
-    let current_idx = panes.iter().position(|&pid| pid == current_pane_id);
+    // Apply session filter if active.
+    if read_sidebar_filter_mode() == app::SidebarFilterMode::Session {
+        panes.retain(|pane_id| {
+            pane_session_ids
+                .get(*pane_id)
+                .is_some_and(|session| session == current_session)
+        });
+    }
+
+    if panes.is_empty() {
+        anyhow::bail!("no matching agents found");
+    }
+
+    let current_anchor =
+        navigation_anchor_pane(&panes, current_pane_id, current_window_id, &pane_window_ids);
+    let current_idx =
+        current_anchor.and_then(|pane_id| panes.iter().position(|&pid| pid == pane_id));
 
     let len = panes.len();
     let target_idx = match &action {
@@ -808,6 +937,33 @@ pub fn navigate(action: NavAction) -> Result<()> {
     Cmd::new("tmux")
         .args(&["switch-client", "-t", target_pane])
         .run()?;
+
+    signal_daemon();
+    Ok(())
+}
+
+/// Set sidebar filter mode from CLI. Toggles if no mode is given.
+pub fn set_filter_mode(mode: Option<&str>) -> Result<()> {
+    let new_mode = match mode {
+        Some(m) => parse_sidebar_filter_mode(m)?,
+        None => read_sidebar_filter_mode().toggle(),
+    };
+
+    // Write to tmux global
+    Cmd::new("tmux")
+        .args(&[
+            "set-option",
+            "-g",
+            "@workmux_sidebar_filter",
+            new_mode.as_str(),
+        ])
+        .run()?;
+
+    // Persist to settings.json
+    let store = crate::state::StateStore::new()?;
+    let mut settings = store.load_settings()?;
+    settings.sidebar_filter = Some(new_mode.as_str().to_string());
+    store.save_settings(&settings)?;
 
     signal_daemon();
     Ok(())
@@ -836,6 +992,11 @@ mod tests {
     fn serializes_session_id_set_deterministically() {
         let ids = parse_session_id_set("$2 $0 $1");
         assert_eq!(serialize_session_id_set(&ids), "$0 $1 $2");
+    }
+
+    #[test]
+    fn parse_sidebar_filter_mode_rejects_invalid_values() {
+        assert!(parse_sidebar_filter_mode("sessoin").is_err());
     }
 
     #[test]
@@ -905,33 +1066,48 @@ mod tests {
     #[test]
     fn resolve_width_uses_synced_width() {
         let config = crate::config::Config::default();
-        // Synced width of 40 in a 200-col window should return 40
         assert_eq!(resolve_width_for(&config, 200, Some(40)), 40);
     }
 
     #[test]
     fn resolve_width_clamps_synced_to_window() {
         let config = crate::config::Config::default();
-        // Synced width of 100 in a 60-col window should clamp to 50 (60 - 10)
-        assert_eq!(resolve_width_for(&config, 60, Some(100)), 50);
-        // Synced width of 5 should clamp to minimum 10
+        assert_eq!(resolve_width_for(&config, 60, Some(80)), 50);
         assert_eq!(resolve_width_for(&config, 200, Some(5)), 10);
     }
 
     #[test]
     fn resolve_width_clamps_narrow_window() {
         let config = crate::config::Config::default();
-        // In a 25-col window, max is 15 (25 - 10), clamp 50 to [10, 15] = 15
         assert_eq!(resolve_width_for(&config, 25, Some(50)), 15);
     }
 
     #[test]
     fn resolve_width_falls_back_to_default_without_sync() {
         let config = crate::config::Config::default();
-        // Default is 10% of window width, clamped to [25, 50]
-        assert_eq!(resolve_width_for(&config, 200, None), 25); // 10% = 20, clamped to 25
-        assert_eq!(resolve_width_for(&config, 500, None), 50); // 10% = 50, at max
-        assert_eq!(resolve_width_for(&config, 400, None), 40); // 10% = 40
+        assert_eq!(resolve_width_for(&config, 200, None), 25);
+        assert_eq!(resolve_width_for(&config, 500, None), 50);
+        assert_eq!(resolve_width_for(&config, 400, None), 40);
+    }
+
+    #[test]
+    fn resolve_width_uses_default_for_excessive_synced_width() {
+        let config = crate::config::Config::default();
+        assert_eq!(resolve_width_for(&config, 200, Some(150)), 25);
+    }
+
+    #[test]
+    fn resolve_width_uses_default_for_excessive_explicit_width() {
+        let mut config = crate::config::Config::default();
+        config.sidebar.width = Some(crate::config::SidebarWidth::Absolute(150));
+        assert_eq!(resolve_width_for(&config, 200, Some(40)), 25);
+    }
+
+    #[test]
+    fn resolve_width_keeps_explicit_width_at_defensive_max() {
+        let mut config = crate::config::Config::default();
+        config.sidebar.width = Some(crate::config::SidebarWidth::Absolute(80));
+        assert_eq!(resolve_width_for(&config, 200, None), 80);
     }
 
     #[test]
@@ -939,5 +1115,113 @@ mod tests {
         let mut config = crate::config::Config::default();
         config.sidebar.height = Some(crate::config::SidebarHeight::Absolute(2));
         assert_eq!(resolve_height_for(&config, 40, Some(1)), 2);
+    }
+
+    #[test]
+    fn resolve_width_uses_explicit_config_before_synced_width() {
+        let mut config = crate::config::Config::default();
+        config.sidebar.width = Some(crate::config::SidebarWidth::Percent(10));
+        assert_eq!(resolve_width_for(&config, 200, Some(150)), 20);
+    }
+
+    #[test]
+    fn resolve_width_keeps_explicit_width_upper_bound() {
+        let mut config = crate::config::Config::default();
+        config.sidebar.width = Some(crate::config::SidebarWidth::Absolute(80));
+        assert_eq!(resolve_width_for(&config, 100, None), 80);
+    }
+
+    #[test]
+    fn current_window_falls_back_to_listed_agent_pane() {
+        let panes = vec!["%1", "%2"];
+        let pane_window_ids = std::collections::HashMap::from([
+            ("%1".to_string(), "@10".to_string()),
+            ("%2".to_string(), "@20".to_string()),
+        ]);
+
+        assert_eq!(
+            current_listed_window_pane(&panes, "%99", "@20", &pane_window_ids),
+            Some("%2")
+        );
+    }
+
+    #[test]
+    fn current_listed_pane_wins_over_window_fallback() {
+        let panes = vec!["%1", "%2"];
+        let pane_window_ids = std::collections::HashMap::from([
+            ("%1".to_string(), "@10".to_string()),
+            ("%2".to_string(), "@10".to_string()),
+        ]);
+
+        assert_eq!(
+            current_listed_window_pane(&panes, "%2", "@10", &pane_window_ids),
+            Some("%2")
+        );
+    }
+
+    #[test]
+    fn navigation_anchor_uses_agent_in_current_window() {
+        let panes = vec!["%1", "%2"];
+        let pane_window_ids = std::collections::HashMap::from([
+            ("%sidebar".to_string(), "@10".to_string()),
+            ("%1".to_string(), "@10".to_string()),
+            ("%2".to_string(), "@20".to_string()),
+        ]);
+
+        assert_eq!(
+            navigation_anchor_pane(&panes, "%sidebar", "@10", &pane_window_ids),
+            Some("%1")
+        );
+    }
+
+    #[test]
+    fn navigation_anchor_prefers_current_agent_pane() {
+        let panes = vec!["%1", "%2"];
+        let pane_window_ids = std::collections::HashMap::from([
+            ("%1".to_string(), "@10".to_string()),
+            ("%2".to_string(), "@10".to_string()),
+        ]);
+
+        assert_eq!(
+            navigation_anchor_pane(&panes, "%2", "@10", &pane_window_ids),
+            Some("%2")
+        );
+    }
+
+    #[test]
+    fn next_from_sidebar_in_filtered_two_window_session_advances_to_other_window() {
+        let panes = vec!["%0", "%317"];
+        let pane_window_ids = std::collections::HashMap::from([
+            ("%sidebar".to_string(), "@0".to_string()),
+            ("%0".to_string(), "@0".to_string()),
+            ("%317".to_string(), "@33".to_string()),
+        ]);
+
+        let current_idx = navigation_anchor_pane(&panes, "%sidebar", "@0", &pane_window_ids)
+            .and_then(|pane_id| panes.iter().position(|&pid| pid == pane_id));
+
+        assert_eq!(current_idx, Some(0));
+        assert_eq!(
+            compute_nav_target(&NavAction::Next, current_idx, panes.len()),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn next_from_agent_in_filtered_two_window_session_advances_to_other_window() {
+        let panes = vec!["%0", "%317"];
+        let pane_window_ids = std::collections::HashMap::from([
+            ("%0".to_string(), "@0".to_string()),
+            ("%317".to_string(), "@33".to_string()),
+        ]);
+
+        let current_idx = navigation_anchor_pane(&panes, "%0", "@0", &pane_window_ids)
+            .and_then(|pane_id| panes.iter().position(|&pid| pid == pane_id));
+
+        assert_eq!(current_idx, Some(0));
+        assert_eq!(
+            compute_nav_target(&NavAction::Next, current_idx, panes.len()),
+            Some(1)
+        );
     }
 }

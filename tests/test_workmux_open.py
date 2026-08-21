@@ -57,6 +57,44 @@ def test_open_recreates_tmux_window_for_existing_worktree(
     assert window_name in list_windows
 
 
+@pytest.mark.tmux_only
+def test_open_adopts_window_recreated_by_tmux_restore(
+    mux_server: TmuxEnvironment, workmux_exe_path: Path, repo_path: Path
+):
+    env = mux_server
+    branch_name = "restored-open"
+    window_name = get_window_name(branch_name)
+
+    write_workmux_config(repo_path)
+    run_workmux_add(env, workmux_exe_path, repo_path, branch_name)
+    worktree_path = get_worktree_path(repo_path, branch_name)
+    env.kill_window(window_name)
+    restored_id = env.tmux(
+        [
+            "new-window",
+            "-d",
+            "-n",
+            window_name,
+            "-c",
+            str(worktree_path),
+            "-P",
+            "-F",
+            "#{window_id}",
+        ]
+    ).stdout.strip()
+
+    result = run_workmux_open(env, workmux_exe_path, repo_path, branch_name)
+
+    assert "Switched to existing" in result.stdout
+    windows = env.tmux(
+        ["list-windows", "-a", "-F", "#{window_id}\t#{window_name}"]
+    ).stdout.splitlines()
+    matching_ids = [
+        line.split("\t", 1)[0] for line in windows if line.endswith(f"\t{window_name}")
+    ]
+    assert matching_ids == [restored_id]
+
+
 # WezTerm: get_current_window() returns None because WezTerm doesn't expose
 # session-level window focus via CLI - GUI focus is controlled by window manager.
 @pytest.mark.tmux_only
@@ -172,10 +210,10 @@ def test_open_with_new_flag_creates_incrementing_suffixes(
 # WezTerm: CLI doesn't support inserting tabs at specific positions like tmux's
 # -a flag. New tabs always append at the end.
 @pytest.mark.tmux_only
-def test_open_new_inserts_after_base_group(
+def test_open_new_inserts_right_of_current_window(
     mux_server: MuxEnvironment, workmux_exe_path: Path, repo_path: Path
 ):
-    """Verifies `workmux open --new` inserts duplicate after base handle group, not at end."""
+    """Verifies `workmux open --new` inserts duplicate right of the current window."""
     env = mux_server
 
     write_workmux_config(repo_path)
@@ -185,22 +223,23 @@ def test_open_new_inserts_after_base_group(
     run_workmux_add(env, workmux_exe_path, repo_path, "my-feature")
     run_workmux_add(env, workmux_exe_path, repo_path, "feature-b")
 
-    # Create a duplicate of my-feature
+    # Run the duplicate open from feature-a, not from the base window.
+    feature_a = get_window_name("feature-a")
+    env.select_window(feature_a)
     run_workmux_open(env, workmux_exe_path, repo_path, "my-feature", new_window=True)
 
     # Get window list (tmux list-windows outputs in index order)
     windows = _get_all_windows(env)
     base = get_window_name("my-feature")
     dup = f"{base}-2"
-    feature_b = get_window_name("feature-b")
 
-    # Duplicate should be immediately after base, and before feature-b
+    # Duplicate should be immediately after the current window where the command ran.
     assert dup in windows, f"Expected {dup} in {windows}"
-    assert windows.index(dup) == windows.index(base) + 1, (
-        f"Duplicate {dup} should be immediately after {base}. Windows: {windows}"
+    assert windows.index(dup) == windows.index(feature_a) + 1, (
+        f"Duplicate {dup} should be immediately after {feature_a}. Windows: {windows}"
     )
-    assert windows.index(feature_b) > windows.index(dup), (
-        f"{feature_b} should be after duplicate {dup}. Windows: {windows}"
+    assert windows.index(dup) < windows.index(base), (
+        f"Duplicate {dup} should appear before {base}. Windows: {windows}"
     )
 
 
@@ -477,8 +516,58 @@ def test_remove_closes_all_duplicate_windows(
     assert len(matching) == 0, f"All windows should be closed, but found: {matching}"
 
 
-# =============================================================================
-# Prompt support tests
+@pytest.mark.tmux_only
+def test_remove_closes_renamed_duplicates_without_killing_reused_name(
+    mux_server: TmuxEnvironment, workmux_exe_path: Path, repo_path: Path
+):
+    env = mux_server
+    branch_name = "feature-remove-renamed-dups"
+    base_window = get_window_name(branch_name)
+
+    write_workmux_config(repo_path)
+    run_workmux_add(env, workmux_exe_path, repo_path, branch_name)
+    run_workmux_open(env, workmux_exe_path, repo_path, branch_name, new_window=True)
+    run_workmux_open(env, workmux_exe_path, repo_path, branch_name, new_window=True)
+
+    owned = []
+    for line in env.tmux(
+        [
+            "list-windows",
+            "-a",
+            "-F",
+            "#{window_id}\t#{window_name}\t#{@workmux_token}",
+        ]
+    ).stdout.splitlines():
+        window_id, window_name, token = line.split("\t")
+        if token:
+            owned.append((window_id, window_name))
+
+    assert len(owned) == 3
+    for index, (window_id, _) in enumerate(owned):
+        env.tmux(["rename-window", "-t", window_id, f"renamed-owned-{index}"])
+
+    replacement_id = env.tmux(
+        [
+            "new-window",
+            "-d",
+            "-n",
+            base_window,
+            "-P",
+            "-F",
+            "#{window_id}",
+        ]
+    ).stdout.strip()
+
+    run_workmux_remove(env, workmux_exe_path, repo_path, branch_name, force=True)
+
+    windows = env.tmux(
+        ["list-windows", "-a", "-F", "#{window_id}\t#{window_name}"]
+    ).stdout.splitlines()
+    owned_ids = {window_id for window_id, _ in owned}
+    assert all(line.split("\t", 1)[0] not in owned_ids for line in windows)
+    assert f"{replacement_id}\t{base_window}" in windows
+
+
 # =============================================================================
 
 
@@ -1010,18 +1099,20 @@ def test_open_target_name_owner_can_switch_existing_target(
 
 
 @pytest.mark.tmux_only
-def test_open_parent_session_routes_window_mode_window(
+def test_open_parent_session_preserves_exact_existing_session(
     mux_server: TmuxEnvironment, workmux_exe_path: Path, repo_path: Path
 ):
-    """Verifies open can route a window-mode worktree into a named tmux session."""
     env = mux_server
     branch_name = "feature-open-parent-session"
-    session_name = "prs"
-    custom_window = f"{DEFAULT_WINDOW_PREFIX}review-open-session"
+    handle = slugify(branch_name)
+    session_name = "WalkingMateOpen"
+    target_name = "Review Open Session"
+    custom_window = f"{DEFAULT_WINDOW_PREFIX}{slugify(target_name)}"
 
     write_workmux_config(repo_path)
     run_workmux_add(env, workmux_exe_path, repo_path, branch_name)
     env.kill_window(get_window_name(branch_name))
+    env.tmux(["new-session", "-d", "-s", session_name])
 
     run_workmux_open(
         env,
@@ -1029,14 +1120,27 @@ def test_open_parent_session_routes_window_mode_window(
         repo_path,
         branch_name,
         parent_session=session_name,
-        target_name="review-open-session",
+        target_name=target_name,
     )
 
     assert_session_exists(env, session_name)
+    assert_session_not_exists(env, session_name.lower())
     result = env.tmux(
         ["list-windows", "-t", f"{session_name}:", "-F", "#{window_name}"]
     )
     assert custom_window in [w for w in result.stdout.strip().split("\n") if w]
+
+    metadata = env.run_command(
+        [
+            "git",
+            "config",
+            "--local",
+            "--get",
+            f"workmux.worktree.{handle}.window-session",
+        ],
+        cwd=repo_path,
+    )
+    assert metadata.stdout.strip() == session_name
 
 
 @pytest.mark.tmux_only

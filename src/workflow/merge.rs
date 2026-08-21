@@ -45,6 +45,16 @@ pub fn merge(
         )
     })?;
 
+    if context.is_main_worktree(&worktree_path) {
+        return Err(anyhow!(
+            "Cannot merge branch '{}' because it is checked out in the main worktree at '{}'. \
+            Create a linked worktree for '{}' first.",
+            branch_to_merge,
+            context.main_worktree_root.display(),
+            branch_to_merge
+        ));
+    }
+
     // The handle is the basename of the worktree directory (used for tmux operations)
     let handle = worktree_path
         .file_name()
@@ -254,10 +264,7 @@ pub fn merge(
     if rebase {
         // Rebase the feature branch on top of target inside its own worktree.
         // This is where conflicts will be detected.
-        println!(
-            "Rebasing '{}' onto '{}'...",
-            &branch_to_merge, target_branch
-        );
+        println!("Rebasing '{}' onto '{}'...", branch_to_merge, target_branch);
         info!(
             branch = %branch_to_merge,
             base = target_branch,
@@ -327,9 +334,12 @@ pub fn merge(
         &branch_to_merge,
         handle,
         &worktree_path,
-        true,
-        false, // keep_branch: always delete when merging
-        no_hooks,
+        cleanup::CleanupOptions {
+            force: true,
+            keep_branch: false,
+            no_hooks,
+            show_hook_output: true,
+        },
     )?;
 
     // Navigate to the target branch window/session and close the source

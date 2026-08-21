@@ -2,8 +2,19 @@
 //!
 //! These helpers are shared between tmux, WezTerm, and any future backends.
 
-use std::borrow::Cow;
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+
+use super::agent::SelectedAgent;
+use crate::config::Config;
+
+use crate::cmd::Cmd;
+
+use super::PaneHandshake;
+use super::handshake::UnixPipeHandshake;
+use super::types::LivePaneInfo;
 
 /// Helper function to add prefix to window name.
 ///
@@ -24,99 +35,89 @@ pub fn is_posix_shell(shell: &str) -> bool {
     matches!(shell_name, "bash" | "zsh" | "sh" | "dash" | "ksh" | "ash")
 }
 
-/// Rewrites an agent command to inject a prompt file's contents.
-///
-/// When a prompt file is provided (via --prompt-file or --prompt-editor), this function
-/// modifies the agent command to automatically pass the prompt content. For example,
-/// "claude" becomes "claude -- \"$(cat PROMPT.md)\"" for POSIX shells, or wrapped in
-/// `sh -c '...'` for non-POSIX shells like nushell.
-///
-/// Only rewrites commands that match the configured agent. For instance, if the config
-/// specifies "gemini" as the agent, a "claude" command won't be rewritten.
-///
-/// Agent-specific prompt injection is handled via `AgentProfile::prompt_argument()`.
-///
-/// For non-POSIX shells (nushell, fish, pwsh), the command is wrapped in `sh -c '...'`
-/// to ensure the `$(cat ...)` command substitution works correctly.
-///
-/// The returned command is prefixed with a space to prevent it from being saved to
-/// shell history (most shells ignore commands starting with a space).
-///
-/// Returns None if the command shouldn't be rewritten (empty, doesn't match configured agent, etc.)
-pub fn rewrite_agent_command(
-    command: &str,
-    prompt_file: &Path,
-    working_dir: &Path,
-    effective_agent: Option<&str>,
-    shell: &str,
-    type_override: Option<&str>,
-) -> Option<String> {
-    let agent_command = effective_agent?;
-    let trimmed_command = command.trim();
-    if trimmed_command.is_empty() {
-        return None;
+/// Return the last `lines` lines from terminal output.
+pub fn tail_lines(output: &str, lines: u16) -> String {
+    let all_lines: Vec<&str> = output.lines().collect();
+    let start = all_lines.len().saturating_sub(lines as usize);
+    all_lines[start..].join("\n")
+}
+
+/// Build a `LivePaneInfo` from shared pane fields.
+pub fn build_live_pane_info(
+    pid: Option<u32>,
+    current_command: Option<String>,
+    working_dir: PathBuf,
+    title: &str,
+    session: String,
+    window: String,
+) -> LivePaneInfo {
+    LivePaneInfo {
+        pid,
+        current_command,
+        working_dir,
+        title: if title.is_empty() {
+            None
+        } else {
+            Some(title.to_string())
+        },
+        session: Some(session),
+        window: Some(window),
+        session_id: None,
+        window_id: None,
     }
+}
 
-    let (pane_token, pane_rest) = crate::config::split_first_token(trimmed_command)?;
-    let (config_token, _) = crate::config::split_first_token(agent_command)?;
+/// Snapshot of live pane fields before conversion to `LivePaneInfo`.
+pub struct LivePaneSnapshot {
+    pub pane_id: String,
+    pub pid: Option<u32>,
+    pub current_command: Option<String>,
+    pub working_dir: PathBuf,
+    pub title: String,
+    pub session: String,
+    pub window: String,
+}
 
-    let resolved_pane_path = crate::config::resolve_executable_path(pane_token)
-        .unwrap_or_else(|| pane_token.to_string());
-    let resolved_config_path = crate::config::resolve_executable_path(config_token)
-        .unwrap_or_else(|| config_token.to_string());
-
-    let pane_stem = Path::new(&resolved_pane_path).file_stem();
-    let config_stem = Path::new(&resolved_config_path).file_stem();
-
-    let type_stem = type_override.map(|kind| {
-        let token = super::agent::find_executable_token(kind);
-        let resolved =
-            crate::config::resolve_executable_path(token).unwrap_or_else(|| token.to_string());
-        Path::new(&resolved).file_stem().map(|stem| stem.to_owned())
-    });
-
-    if pane_stem != config_stem && type_stem.as_ref().and_then(|stem| stem.as_deref()) != pane_stem
-    {
-        return None;
+impl LivePaneSnapshot {
+    pub fn into_pair(self) -> (String, LivePaneInfo) {
+        let pane_id = self.pane_id;
+        let info = build_live_pane_info(
+            self.pid,
+            self.current_command,
+            self.working_dir,
+            &self.title,
+            self.session,
+            self.window,
+        );
+        (pane_id, info)
     }
+}
 
-    let relative = prompt_file.strip_prefix(working_dir).unwrap_or(prompt_file);
-    let prompt_path = relative.to_string_lossy();
-    let rest = pane_rest.trim_start();
+/// Build a pane ID map from live pane snapshots.
+pub fn live_pane_map<I>(snapshots: I) -> HashMap<String, LivePaneInfo>
+where
+    I: IntoIterator<Item = LivePaneSnapshot>,
+{
+    snapshots
+        .into_iter()
+        .map(LivePaneSnapshot::into_pair)
+        .collect()
+}
 
-    // Build the inner command step-by-step to ensure correct order:
-    // [executable] [default_subcommand?] [user_args] [prompt_argument]
-    let profile = super::agent::resolve_profile_with_type(effective_agent, type_override);
-    let mut inner_cmd = pane_token.to_string();
+/// Resolve the default shell from `$SHELL`, falling back when unset.
+pub fn default_shell(fallback: &str) -> Result<String> {
+    std::env::var("SHELL").or_else(|_| Ok(fallback.to_string()))
+}
 
-    // Insert default subcommand (e.g., "chat" for kiro-cli) if the user
-    // hasn't already included it in their config args.
-    if let Some(subcmd) = profile.default_subcommand()
-        && needs_default_subcommand(rest, subcmd)
-    {
-        inner_cmd.push(' ');
-        inner_cmd.push_str(subcmd);
-    }
+/// Create a Unix pipe handshake for shell startup synchronization.
+pub fn unix_pipe_handshake() -> Result<Box<dyn PaneHandshake>> {
+    Ok(Box::new(UnixPipeHandshake::new()?))
+}
 
-    // Add user-provided arguments from config (must come before the prompt)
-    if !rest.is_empty() {
-        inner_cmd.push(' ');
-        inner_cmd.push_str(rest);
-    }
-
-    // Add the prompt argument
-    inner_cmd.push(' ');
-    inner_cmd.push_str(&profile.prompt_argument(&prompt_path));
-
-    // For POSIX shells (bash, zsh, sh, etc.), use the command directly.
-    // For non-POSIX shells (nushell, fish, pwsh), wrap in sh -c '...' to ensure
-    // $(cat ...) command substitution works.
-    // Prefix with space to prevent shell history entry.
-    if is_posix_shell(shell) {
-        Some(format!(" {}", inner_cmd))
-    } else {
-        Some(format!(" {}", wrap_for_non_posix_shell(&inner_cmd)))
-    }
+/// Run a shell script detached via `nohup sh -c`.
+pub fn run_detached_sh_c(script: &str) -> Result<()> {
+    let bg_script = format!("nohup sh -c '{}' >/dev/null 2>&1 &", script);
+    Cmd::new("sh").args(&["-c", &bg_script]).run().map(|_| ())
 }
 
 /// Resolve a pane's command: handle `<agent>` placeholder, auto-detect known
@@ -130,119 +131,164 @@ pub struct ResolvedCommand {
     pub command: String,
     /// Whether the command was rewritten to inject a prompt (needs auto-status).
     pub prompt_injected: bool,
-    /// The effective agent for this pane (may differ from window-level agent for auto-detected agents).
-    pub effective_agent: Option<String>,
+    /// Selected agent metadata for agent panes.
+    pub selected_agent: Option<SelectedAgent>,
+    /// Command before prompt injection, so `render_command` stays idempotent.
+    base_command: String,
+    prompt_argument: Option<String>,
+    posix_shell: bool,
+    use_agent_command: bool,
+    apply_agent_prefix: bool,
 }
 
-pub fn resolve_pane_command(
+impl ResolvedCommand {
+    pub fn render_command(&self) -> String {
+        let mut command = if self.use_agent_command {
+            self.renderable_command()
+        } else {
+            self.render_raw_command()
+        };
+        if let Some(prompt_argument) = &self.prompt_argument {
+            command.push(' ');
+            command.push_str(prompt_argument);
+            command = if self.posix_shell {
+                command
+            } else {
+                wrap_for_non_posix_shell(&command)
+            };
+            command.insert(0, ' ');
+        }
+        command
+    }
+
+    pub fn renderable_command(&self) -> String {
+        self.selected_agent
+            .as_ref()
+            .map(SelectedAgent::shell_command)
+            .unwrap_or_else(|| self.base_command.clone())
+    }
+
+    fn render_raw_command(&self) -> String {
+        let Some(agent) = &self.selected_agent else {
+            return self.base_command.clone();
+        };
+        if !self.apply_agent_prefix {
+            return self.base_command.clone();
+        }
+        let mut prefix = agent.command.shell_string();
+        if prefix == self.base_command || !self.base_command.starts_with(&agent.command.program) {
+            return self.base_command.clone();
+        }
+        prefix.push_str(&self.base_command[agent.command.program.len()..]);
+        prefix
+    }
+}
+
+pub fn resolve_pane_command_with_config(
     pane_command: Option<&str>,
     run_commands: bool,
     prompt_file_path: Option<&Path>,
     working_dir: &Path,
-    effective_agent: Option<&str>,
+    config: &Config,
+    task_agent: Option<&str>,
     shell: &str,
-    type_override: Option<&str>,
 ) -> Option<ResolvedCommand> {
     let raw_command = pane_command?;
-
-    let (command, pane_effective_agent) = if raw_command == "<agent>" {
-        // Bare <agent> - use window-level effective agent
-        let agent = effective_agent?;
-        (agent, effective_agent)
-    } else if super::agent::is_known_agent(raw_command) {
-        // Known agent command (e.g., "codex --flags") - use itself as effective
-        // agent so prompt injection works even when it's not the configured agent
-        (raw_command, Some(raw_command))
-    } else {
-        // Regular command - use window-level effective agent for prompt injection matching
-        (raw_command, effective_agent)
-    };
-
     if !run_commands {
         return None;
     }
 
-    let result = adjust_command(
-        command,
-        prompt_file_path,
-        working_dir,
-        pane_effective_agent,
-        shell,
-        type_override,
-    );
-    let prompt_injected = matches!(result, Cow::Owned(_));
-    Some(ResolvedCommand {
-        command: result.into_owned(),
-        prompt_injected,
-        effective_agent: pane_effective_agent.map(|s| s.to_string()),
-    })
-}
-
-/// Adjust a command for execution, potentially rewriting it to inject prompts.
-///
-/// This is a convenience wrapper around `rewrite_agent_command` that returns
-/// the original command as a borrowed reference if no rewriting is needed.
-pub fn adjust_command<'a>(
-    command: &'a str,
-    prompt_file_path: Option<&Path>,
-    working_dir: &Path,
-    effective_agent: Option<&str>,
-    shell: &str,
-    type_override: Option<&str>,
-) -> Cow<'a, str> {
-    if let Some(prompt_path) = prompt_file_path
-        && let Some(rewritten) = rewrite_agent_command(
-            command,
-            prompt_path,
-            working_dir,
-            effective_agent,
-            shell,
-            type_override,
-        )
+    let default_agent = super::agent::resolve_selected_agent(config, task_agent);
+    let mut selected_agent = None;
+    let mut use_agent_command = false;
+    let mut apply_agent_prefix = false;
+    let command = if raw_command == "<agent>" {
+        let agent = default_agent?;
+        let command = agent.shell_command();
+        selected_agent = Some(agent);
+        use_agent_command = true;
+        command
+    } else if let Some((selector, extra_args)) = parse_agent_placeholder_with_args(raw_command) {
+        let mut agent = match selector {
+            Some(name) => super::agent::resolve_selected_agent(config, Some(name))?,
+            None => default_agent?,
+        };
+        agent.command.append_args_fragment(extra_args);
+        let command = agent.shell_command();
+        selected_agent = Some(agent);
+        use_agent_command = true;
+        command
+    } else if let Some(name) = raw_command
+        .strip_prefix("<agent:")
+        .and_then(|rest| rest.strip_suffix('>'))
     {
-        return Cow::Owned(rewritten);
-    }
-
-    // Even without a prompt, insert the default subcommand if needed
-    // (e.g., "kiro-cli" -> "kiro-cli chat"). Only applies when the
-    // command itself is the agent (stem must match).
-    let profile = super::agent::resolve_profile_with_type(effective_agent, type_override);
-    if let Some(subcmd) = profile.default_subcommand()
-        && let Some((token, rest_with_leading)) = crate::config::split_first_token(command)
-    {
-        let resolved =
-            crate::config::resolve_executable_path(token).unwrap_or_else(|| token.to_string());
-        let stem = Path::new(&resolved)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-        if stem == profile.name() {
-            let rest = rest_with_leading.trim_start();
-            if needs_default_subcommand(rest, subcmd) {
-                return if rest.is_empty() {
-                    Cow::Owned(format!("{} {}", token, subcmd))
-                } else {
-                    Cow::Owned(format!("{} {} {}", token, subcmd, rest))
-                };
-            }
+        let agent = super::agent::resolve_selected_agent(config, Some(name))?;
+        let command = agent.shell_command();
+        selected_agent = Some(agent);
+        use_agent_command = true;
+        command
+    } else if default_agent.as_ref().is_some_and(|agent| {
+        crate::config::is_agent_command(raw_command, &agent.shell_command())
+            || crate::config::is_agent_command(raw_command, agent.kind())
+    }) {
+        if let Some(agent) = default_agent.as_ref()
+            && raw_command.starts_with(&agent.command.program)
+            && (!agent.command.env.is_empty()
+                || !agent.command.env_args.is_empty()
+                || !agent.command.env_assignments.is_empty())
+        {
+            apply_agent_prefix = true;
         }
+        selected_agent = default_agent;
+        raw_command.to_string()
+    } else if super::agent::is_known_agent(raw_command) {
+        selected_agent = super::agent::SelectedAgent::from_raw(raw_command);
+        raw_command.to_string()
+    } else {
+        raw_command.to_string()
+    };
+
+    let prompt_argument = selected_agent.as_ref().and_then(|agent| {
+        prompt_file_path.map(|prompt_path| {
+            let relative = prompt_path.strip_prefix(working_dir).unwrap_or(prompt_path);
+            agent.profile.prompt_argument(&relative.to_string_lossy())
+        })
+    });
+    let prompt_injected = prompt_argument.is_some();
+    if let Some(agent) = selected_agent.as_mut()
+        && let Some(subcmd) = agent.profile.default_subcommand()
+    {
+        agent.command.insert_default_subcommand(subcmd);
     }
 
-    Cow::Borrowed(command)
+    let mut resolved = ResolvedCommand {
+        command: command.clone(),
+        base_command: command,
+        prompt_injected,
+        selected_agent,
+        prompt_argument,
+        posix_shell: is_posix_shell(shell),
+        use_agent_command,
+        apply_agent_prefix,
+    };
+    resolved.command = resolved.render_command();
+    Some(resolved)
 }
 
-/// Check whether a default subcommand needs to be inserted.
-///
-/// Returns `true` when the user's args don't already start with the
-/// subcommand (e.g., "chat"). Flags like `--verbose` are not subcommands,
-/// so the default is still inserted before them.
-fn needs_default_subcommand(rest: &str, subcmd: &str) -> bool {
-    match rest.split_whitespace().next() {
-        None => true,                                  // no args at all
-        Some(first) if first == subcmd => false,       // already has it
-        Some(first) if first.starts_with('-') => true, // flag, not a subcommand
-        Some(_) => false,                              // some other subcommand
+fn parse_agent_placeholder_with_args(raw_command: &str) -> Option<(Option<&str>, &str)> {
+    let rest = raw_command.strip_prefix("<agent")?;
+    let (selector, rest) = if let Some(rest) = rest.strip_prefix(':') {
+        let (name, rest) = rest.split_once('>')?;
+        (Some(name), rest)
+    } else {
+        let rest = rest.strip_prefix('>')?;
+        (None, rest)
+    };
+    let extra_args = rest.trim_start();
+    if extra_args.is_empty() {
+        return None;
     }
+    Some((selector, extra_args))
 }
 
 /// Escape a string for embedding inside a double-quoted shell context.
@@ -284,64 +330,19 @@ pub fn wrap_for_non_posix_shell(command: &str) -> String {
     format!("sh -c '{}'", escaped)
 }
 
-/// Inject a permissions flag into an agent command string.
-///
-/// Inserts the flag after the real agent executable, looking past `env`
-/// wrappers and `VAR=value` assignments.
-/// For commands like ` claude -- "$(cat PROMPT.md)"`, produces
-/// ` claude --dangerously-skip-permissions -- "$(cat PROMPT.md)"`.
-///
-/// For non-POSIX wrapped commands like ` sh -c 'claude -- ...'`, the flag
-/// is inserted inside the inner command.
-pub fn inject_skip_permissions_flag(command: &str, flag: &str) -> String {
-    // Handle the leading space (history prevention prefix)
-    let trimmed = command.trim_start();
-    let leading_spaces = &command[..command.len() - trimmed.len()];
-
-    // Handle sh -c wrapper (non-POSIX shells)
-    if trimmed.starts_with("sh -c '") && trimmed.ends_with('\'') {
-        let inner = &trimmed[7..trimmed.len() - 1];
-        let inner_unescaped = inner.replace("'\\''", "'");
-        let injected = inject_flag_after_agent_executable(&inner_unescaped, flag);
-        let re_escaped = injected.replace('\'', "'\\''");
-        return format!("{}sh -c '{}'", leading_spaces, re_escaped);
-    }
-
-    format!(
-        "{}{}",
-        leading_spaces,
-        inject_flag_after_agent_executable(trimmed, flag)
-    )
-}
-
-/// Insert a flag after the real agent executable in a command,
-/// handling `env` wrappers and `VAR=value` assignments.
-fn inject_flag_after_agent_executable(command: &str, flag: &str) -> String {
-    let exe_token = super::agent::find_executable_token(command);
-    if exe_token.is_empty() {
-        return format!("{} {}", command, flag);
-    }
-
-    // Use pointer arithmetic to find the token's position in the original string
-    let exe_start = exe_token.as_ptr() as usize - command.as_ptr() as usize;
-    let exe_end = exe_start + exe_token.len();
-
-    let before = &command[..exe_end];
-    let after = &command[exe_end..];
-
-    if after.is_empty() {
-        format!("{} {}", before, flag)
-    } else {
-        format!("{} {}{}", before, flag, after)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
 
     // --- prefixed tests ---
+
+    #[test]
+    fn test_tail_lines() {
+        assert_eq!(tail_lines("one\ntwo\nthree", 2), "two\nthree");
+        assert_eq!(tail_lines("one\ntwo\nthree", 10), "one\ntwo\nthree");
+        assert_eq!(tail_lines("", 5), "");
+    }
 
     #[test]
     fn test_prefixed() {
@@ -379,213 +380,6 @@ mod tests {
     fn test_is_posix_shell_fish() {
         assert!(!is_posix_shell("/usr/bin/fish"));
         assert!(!is_posix_shell("/opt/homebrew/bin/fish"));
-    }
-
-    // --- rewrite_agent_command tests for POSIX shells ---
-
-    #[test]
-    fn test_rewrite_claude_command_posix() {
-        let prompt_file = PathBuf::from("/tmp/worktree/PROMPT.md");
-        let working_dir = PathBuf::from("/tmp/worktree");
-
-        let result = rewrite_agent_command(
-            "claude",
-            &prompt_file,
-            &working_dir,
-            Some("claude"),
-            "/bin/zsh",
-            None,
-        );
-        // POSIX shell: no wrapper, prefixed with space to prevent history
-        assert_eq!(result, Some(" claude -- \"$(cat PROMPT.md)\"".to_string()));
-    }
-
-    #[test]
-    fn test_rewrite_gemini_command_posix() {
-        let prompt_file = PathBuf::from("/tmp/worktree/PROMPT.md");
-        let working_dir = PathBuf::from("/tmp/worktree");
-
-        let result = rewrite_agent_command(
-            "gemini",
-            &prompt_file,
-            &working_dir,
-            Some("gemini"),
-            "/bin/bash",
-            None,
-        );
-        assert_eq!(result, Some(" gemini -i \"$(cat PROMPT.md)\"".to_string()));
-    }
-
-    #[test]
-    fn test_rewrite_opencode_command_posix() {
-        let prompt_file = PathBuf::from("/tmp/worktree/PROMPT.md");
-        let working_dir = PathBuf::from("/tmp/worktree");
-
-        let result = rewrite_agent_command(
-            "opencode",
-            &prompt_file,
-            &working_dir,
-            Some("opencode"),
-            "/bin/zsh",
-            None,
-        );
-        assert_eq!(
-            result,
-            Some(" opencode --prompt \"$(cat PROMPT.md)\"".to_string())
-        );
-    }
-
-    #[test]
-    fn test_rewrite_kiro_bare_command_posix() {
-        let prompt_file = PathBuf::from("/tmp/worktree/PROMPT.md");
-        let working_dir = PathBuf::from("/tmp/worktree");
-
-        // agent: kiro-cli (bare, no "chat" subcommand)
-        let result = rewrite_agent_command(
-            "kiro-cli",
-            &prompt_file,
-            &working_dir,
-            Some("kiro-cli"),
-            "/bin/zsh",
-            None,
-        );
-        assert_eq!(
-            result,
-            Some(" kiro-cli chat \"$(cat PROMPT.md)\"".to_string())
-        );
-    }
-
-    #[test]
-    fn test_rewrite_kiro_with_chat_subcommand() {
-        let prompt_file = PathBuf::from("/tmp/worktree/PROMPT.md");
-        let working_dir = PathBuf::from("/tmp/worktree");
-
-        // agent: "kiro-cli chat" (user already includes chat)
-        let result = rewrite_agent_command(
-            "kiro-cli chat",
-            &prompt_file,
-            &working_dir,
-            Some("kiro-cli chat"),
-            "/bin/zsh",
-            None,
-        );
-        assert_eq!(
-            result,
-            Some(" kiro-cli chat \"$(cat PROMPT.md)\"".to_string())
-        );
-    }
-
-    #[test]
-    fn test_rewrite_kiro_with_chat_and_flags() {
-        let prompt_file = PathBuf::from("/tmp/worktree/PROMPT.md");
-        let working_dir = PathBuf::from("/tmp/worktree");
-
-        // agent: "kiro-cli chat --model sonnet"
-        let result = rewrite_agent_command(
-            "kiro-cli chat --model sonnet",
-            &prompt_file,
-            &working_dir,
-            Some("kiro-cli chat --model sonnet"),
-            "/bin/zsh",
-            None,
-        );
-        assert_eq!(
-            result,
-            Some(" kiro-cli chat --model sonnet \"$(cat PROMPT.md)\"".to_string())
-        );
-    }
-
-    #[test]
-    fn test_rewrite_command_with_args_posix() {
-        let prompt_file = PathBuf::from("/tmp/worktree/PROMPT.md");
-        let working_dir = PathBuf::from("/tmp/worktree");
-
-        let result = rewrite_agent_command(
-            "claude --verbose",
-            &prompt_file,
-            &working_dir,
-            Some("claude"),
-            "/bin/bash",
-            None,
-        );
-        assert_eq!(
-            result,
-            Some(" claude --verbose -- \"$(cat PROMPT.md)\"".to_string())
-        );
-    }
-
-    #[test]
-    fn test_rewrite_typed_wrapper_command_posix() {
-        let prompt_file = PathBuf::from("/tmp/worktree/PROMPT.md");
-        let working_dir = PathBuf::from("/tmp/worktree");
-
-        let result = rewrite_agent_command(
-            "claudeg --dangerously-skip-permissions",
-            &prompt_file,
-            &working_dir,
-            Some("claudeg --dangerously-skip-permissions"),
-            "/bin/bash",
-            Some("claude"),
-        );
-        assert_eq!(
-            result,
-            Some(" claudeg --dangerously-skip-permissions -- \"$(cat PROMPT.md)\"".to_string())
-        );
-    }
-
-    // --- rewrite_agent_command tests for non-POSIX shells ---
-
-    #[test]
-    fn test_rewrite_claude_command_nushell() {
-        let prompt_file = PathBuf::from("/tmp/worktree/PROMPT.md");
-        let working_dir = PathBuf::from("/tmp/worktree");
-
-        let result = rewrite_agent_command(
-            "claude",
-            &prompt_file,
-            &working_dir,
-            Some("claude"),
-            "/opt/homebrew/bin/nu",
-            None,
-        );
-        // Non-POSIX shell: wrap in sh -c, prefixed with space
-        assert_eq!(
-            result,
-            Some(" sh -c 'claude -- \"$(cat PROMPT.md)\"'".to_string())
-        );
-    }
-
-    #[test]
-    fn test_rewrite_mismatched_agent() {
-        let prompt_file = PathBuf::from("/tmp/worktree/PROMPT.md");
-        let working_dir = PathBuf::from("/tmp/worktree");
-
-        // Command is for claude but agent is gemini
-        let result = rewrite_agent_command(
-            "claude",
-            &prompt_file,
-            &working_dir,
-            Some("gemini"),
-            "/bin/zsh",
-            None,
-        );
-        assert_eq!(result, None);
-    }
-
-    #[test]
-    fn test_rewrite_empty_command() {
-        let prompt_file = PathBuf::from("/tmp/worktree/PROMPT.md");
-        let working_dir = PathBuf::from("/tmp/worktree");
-
-        let result = rewrite_agent_command(
-            "",
-            &prompt_file,
-            &working_dir,
-            Some("claude"),
-            "/bin/zsh",
-            None,
-        );
-        assert_eq!(result, None);
     }
 
     // --- escape_for_double_quotes tests ---
@@ -686,375 +480,434 @@ mod tests {
         );
     }
 
-    // --- inject_skip_permissions_flag tests ---
+    // --- structured agent resolver tests ---
 
-    #[test]
-    fn test_inject_skip_permissions_with_prompt() {
-        let result = inject_skip_permissions_flag(
-            " claude -- \"$(cat PROMPT.md)\"",
-            "--dangerously-skip-permissions",
-        );
-        assert_eq!(
-            result,
-            " claude --dangerously-skip-permissions -- \"$(cat PROMPT.md)\""
-        );
+    fn config_with_agent(agent: &str) -> Config {
+        Config {
+            agent: Some(agent.to_string()),
+            selected_agent: Some(agent.to_string()),
+            ..Default::default()
+        }
     }
 
     #[test]
-    fn test_inject_skip_permissions_with_existing_args() {
-        let result = inject_skip_permissions_flag(
-            " claude --verbose -- \"$(cat PROMPT.md)\"",
-            "--dangerously-skip-permissions",
-        );
-        assert_eq!(
-            result,
-            " claude --dangerously-skip-permissions --verbose -- \"$(cat PROMPT.md)\""
-        );
-    }
-
-    #[test]
-    fn test_inject_skip_permissions_bare_command() {
-        let result = inject_skip_permissions_flag("claude", "--dangerously-skip-permissions");
-        assert_eq!(result, "claude --dangerously-skip-permissions");
-    }
-
-    #[test]
-    fn test_inject_skip_permissions_non_posix_shell() {
-        let result = inject_skip_permissions_flag(
-            " sh -c 'claude -- \"$(cat PROMPT.md)\"'",
-            "--dangerously-skip-permissions",
-        );
-        assert_eq!(
-            result,
-            " sh -c 'claude --dangerously-skip-permissions -- \"$(cat PROMPT.md)\"'"
-        );
-    }
-
-    #[test]
-    fn test_inject_skip_permissions_env_wrapped() {
-        let result = inject_skip_permissions_flag(
-            " env -u FOO claude -- \"$(cat PROMPT.md)\"",
-            "--dangerously-skip-permissions",
-        );
-        assert_eq!(
-            result,
-            " env -u FOO claude --dangerously-skip-permissions -- \"$(cat PROMPT.md)\""
-        );
-    }
-
-    #[test]
-    fn test_inject_skip_permissions_env_with_assignments() {
-        let result =
-            inject_skip_permissions_flag("env FOO=bar claude", "--dangerously-skip-permissions");
-        assert_eq!(result, "env FOO=bar claude --dangerously-skip-permissions");
-    }
-
-    // --- resolve_pane_command tests ---
-
-    #[test]
-    fn test_resolve_pane_command_none_when_no_command() {
-        let result =
-            resolve_pane_command(None, true, None, Path::new("/tmp"), None, "/bin/zsh", None);
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_resolve_pane_command_none_when_run_commands_false() {
-        let result = resolve_pane_command(
-            Some("echo hello"),
-            false,
-            None,
-            Path::new("/tmp"),
-            None,
-            "/bin/zsh",
-            None,
-        );
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_resolve_pane_command_returns_command_as_is() {
-        let result = resolve_pane_command(
-            Some("vim"),
-            true,
-            None,
-            Path::new("/tmp"),
-            None,
-            "/bin/zsh",
-            None,
-        );
-        let resolved = result.unwrap();
-        assert_eq!(resolved.command, "vim");
-        assert!(!resolved.prompt_injected);
-    }
-
-    #[test]
-    fn test_resolve_pane_command_agent_placeholder_with_agent() {
-        let result = resolve_pane_command(
+    fn resolve_structured_pane_command_expands_agent_placeholder() {
+        let config = config_with_agent("claude");
+        let resolved = resolve_pane_command_with_config(
             Some("<agent>"),
             true,
             None,
             Path::new("/tmp"),
-            Some("claude"),
-            "/bin/zsh",
+            &config,
             None,
-        );
-        let resolved = result.unwrap();
+            "/bin/zsh",
+        )
+        .unwrap();
         assert_eq!(resolved.command, "claude");
-        assert!(!resolved.prompt_injected);
+        assert_eq!(resolved.selected_agent.unwrap().kind(), "claude");
     }
 
     #[test]
-    fn test_resolve_pane_command_agent_placeholder_without_agent() {
-        let result = resolve_pane_command(
+    fn resolve_structured_pane_command_uses_named_profile() {
+        let mut config = config_with_agent("cc-sonnet");
+        config.agents.insert(
+            "cc-sonnet".to_string(),
+            crate::config::AgentEntry {
+                command: Some("claude".to_string()),
+                agent_type: Some("claude".to_string()),
+                args: vec!["--model".to_string(), "sonnet".to_string()],
+                env: std::collections::BTreeMap::new(),
+            },
+        );
+        let resolved = resolve_pane_command_with_config(
             Some("<agent>"),
             true,
             None,
             Path::new("/tmp"),
+            &config,
             None,
             "/bin/zsh",
-            None,
-        );
-        assert!(result.is_none());
+        )
+        .unwrap();
+        assert_eq!(resolved.command, "claude --model sonnet");
+        assert_eq!(resolved.selected_agent.unwrap().kind(), "claude");
     }
 
     #[test]
-    fn test_resolve_pane_command_with_prompt_injection() {
+    fn resolve_structured_pane_command_supports_named_placeholder() {
+        let mut config = config_with_agent("claude");
+        config.agents.insert(
+            "codex-mini".to_string(),
+            crate::config::AgentEntry {
+                command: Some("codex".to_string()),
+                agent_type: Some("codex".to_string()),
+                args: vec!["exec".to_string(), "-m".to_string(), "mini".to_string()],
+                env: std::collections::BTreeMap::new(),
+            },
+        );
+        let resolved = resolve_pane_command_with_config(
+            Some("<agent:codex-mini>"),
+            true,
+            None,
+            Path::new("/tmp"),
+            &config,
+            None,
+            "/bin/zsh",
+        )
+        .unwrap();
+        assert_eq!(resolved.command, "codex exec -m mini");
+        assert_eq!(resolved.selected_agent.unwrap().kind(), "codex");
+    }
+
+    #[test]
+    fn resolve_structured_pane_command_applies_env_and_prompt() {
         let prompt = PathBuf::from("/tmp/worktree/PROMPT.md");
         let working_dir = PathBuf::from("/tmp/worktree");
-        let result = resolve_pane_command(
-            Some("claude"),
-            true,
-            Some(&prompt),
-            &working_dir,
-            Some("claude"),
-            "/bin/zsh",
-            None,
+        let mut config = config_with_agent("cc-proxy");
+        config.agents.insert(
+            "cc-proxy".to_string(),
+            crate::config::AgentEntry {
+                command: Some("/bin/claude wrapper".to_string()),
+                agent_type: Some("claude".to_string()),
+                args: vec!["--verbose".to_string()],
+                env: std::collections::BTreeMap::from([(
+                    "ANTHROPIC_BASE_URL".to_string(),
+                    crate::config::AgentEnvValue::Literal("http://localhost:18765".to_string()),
+                )]),
+            },
         );
-        let resolved = result.unwrap();
-        assert!(resolved.prompt_injected);
-        assert!(resolved.command.contains("PROMPT.md"));
-    }
-
-    #[test]
-    fn test_resolve_pane_command_no_injection_for_mismatched_agent() {
-        let prompt = PathBuf::from("/tmp/worktree/PROMPT.md");
-        let working_dir = PathBuf::from("/tmp/worktree");
-        let result = resolve_pane_command(
-            Some("vim"),
-            true,
-            Some(&prompt),
-            &working_dir,
-            Some("claude"),
-            "/bin/zsh",
-            None,
-        );
-        let resolved = result.unwrap();
-        assert!(!resolved.prompt_injected);
-        assert_eq!(resolved.command, "vim");
-    }
-
-    #[test]
-    fn test_resolve_pane_command_bare_agent_effective_agent_field() {
-        let result = resolve_pane_command(
+        let resolved = resolve_pane_command_with_config(
             Some("<agent>"),
             true,
+            Some(&prompt),
+            &working_dir,
+            &config,
             None,
-            Path::new("/tmp"),
-            Some("claude"),
             "/bin/zsh",
-            None,
+        )
+        .unwrap();
+        assert_eq!(
+            resolved.command,
+            " env ANTHROPIC_BASE_URL=http://localhost:18765 /bin/claude wrapper --verbose -- \"$(cat PROMPT.md)\""
         );
-        let resolved = result.unwrap();
-        assert_eq!(resolved.command, "claude");
-        assert_eq!(resolved.effective_agent.as_deref(), Some("claude"));
+        assert!(resolved.prompt_injected);
     }
 
     #[test]
-    fn test_resolve_pane_command_regular_command_effective_agent_field() {
-        let result = resolve_pane_command(
+    fn resolve_structured_pane_command_injects_prompt_once_for_literal_agent_name() {
+        let prompt = PathBuf::from("/tmp/worktree/PROMPT.md");
+        let working_dir = PathBuf::from("/tmp/worktree");
+        let config = config_with_agent("claude");
+        let resolved = resolve_pane_command_with_config(
+            Some("claude"),
+            true,
+            Some(&prompt),
+            &working_dir,
+            &config,
+            None,
+            "/bin/zsh",
+        )
+        .unwrap();
+        assert_eq!(resolved.command, " claude -- \"$(cat PROMPT.md)\"");
+        assert_eq!(resolved.render_command(), resolved.command);
+    }
+
+    #[test]
+    fn resolve_structured_pane_command_wraps_non_posix_shell() {
+        let prompt = PathBuf::from("/tmp/worktree/PROMPT.md");
+        let working_dir = PathBuf::from("/tmp/worktree");
+        let config = config_with_agent("claude");
+        let resolved = resolve_pane_command_with_config(
+            Some("<agent>"),
+            true,
+            Some(&prompt),
+            &working_dir,
+            &config,
+            None,
+            "/opt/homebrew/bin/nu",
+        )
+        .unwrap();
+        assert_eq!(resolved.command, " sh -c 'claude -- \"$(cat PROMPT.md)\"'");
+    }
+
+    #[test]
+    fn resolve_structured_pane_command_preserves_regular_command() {
+        let config = config_with_agent("claude");
+        let resolved = resolve_pane_command_with_config(
             Some("vim"),
             true,
             None,
             Path::new("/tmp"),
-            Some("claude"),
-            "/bin/zsh",
+            &config,
             None,
-        );
-        let resolved = result.unwrap();
+            "/bin/zsh",
+        )
+        .unwrap();
         assert_eq!(resolved.command, "vim");
-        // Regular commands still carry the window-level agent
-        assert_eq!(resolved.effective_agent.as_deref(), Some("claude"));
-    }
-
-    // --- auto-detection of known agent commands ---
-
-    #[test]
-    fn test_resolve_pane_command_known_agent_auto_detected() {
-        // "codex --flags" is a known agent, should auto-detect even when
-        // the window-level agent is different
-        let result = resolve_pane_command(
-            Some("codex --yolo"),
-            true,
-            None,
-            Path::new("/tmp"),
-            Some("claude"), // window-level agent is claude
-            "/bin/zsh",
-            None,
-        );
-        let resolved = result.unwrap();
-        assert_eq!(resolved.command, "codex --yolo");
-        // effective_agent should be the command itself, not the window-level agent
-        assert_eq!(resolved.effective_agent.as_deref(), Some("codex --yolo"));
+        assert!(resolved.selected_agent.is_none());
     }
 
     #[test]
-    fn test_resolve_pane_command_known_agent_prompt_injection() {
+    fn resolve_structured_pane_command_injects_antigravity_prompt() {
         let prompt = PathBuf::from("/tmp/worktree/PROMPT.md");
         let working_dir = PathBuf::from("/tmp/worktree");
-        let result = resolve_pane_command(
-            Some("codex"),
+        let config = config_with_agent("agy");
+        let resolved = resolve_pane_command_with_config(
+            Some("agy"),
             true,
             Some(&prompt),
             &working_dir,
-            Some("claude"), // window-level is claude, pane is codex
-            "/bin/zsh",
+            &config,
             None,
-        );
-        let resolved = result.unwrap();
-        assert!(resolved.prompt_injected);
-        assert!(resolved.command.contains("PROMPT.md"));
-        assert_eq!(resolved.effective_agent.as_deref(), Some("codex"));
-    }
+            "/bin/zsh",
+        )
+        .unwrap();
 
-    #[test]
-    fn test_resolve_pane_command_known_agent_no_window_agent() {
-        // Known agent should work even without any window-level agent
-        let prompt = PathBuf::from("/tmp/worktree/PROMPT.md");
-        let working_dir = PathBuf::from("/tmp/worktree");
-        let result = resolve_pane_command(
-            Some("gemini"),
-            true,
-            Some(&prompt),
-            &working_dir,
-            None, // no window-level agent at all
-            "/bin/zsh",
-            None,
-        );
-        let resolved = result.unwrap();
         assert!(resolved.prompt_injected);
-        // Should use gemini's profile (-i flag)
         assert!(resolved.command.contains("-i"));
-        assert_eq!(resolved.effective_agent.as_deref(), Some("gemini"));
+        assert!(resolved.command.contains("PROMPT.md"));
+        assert_eq!(resolved.selected_agent.unwrap().kind(), "agy");
     }
 
-    // --- kiro-cli default subcommand tests ---
-
     #[test]
-    fn test_resolve_pane_command_kiro_bare_inserts_chat() {
-        // agent: kiro-cli, no prompt -> should become "kiro-cli chat"
-        let result = resolve_pane_command(
+    fn resolve_structured_pane_command_inserts_default_subcommand_before_flags() {
+        let mut config = config_with_agent("kiro");
+        config.agents.insert(
+            "kiro".to_string(),
+            crate::config::AgentEntry {
+                command: Some("kiro-cli".to_string()),
+                agent_type: Some("kiro-cli".to_string()),
+                args: vec!["--verbose".to_string()],
+                env: std::collections::BTreeMap::new(),
+            },
+        );
+        let resolved = resolve_pane_command_with_config(
             Some("<agent>"),
             true,
             None,
             Path::new("/tmp"),
-            Some("kiro-cli"),
+            &config,
+            None,
             "/bin/zsh",
-            None,
-        );
-        let resolved = result.unwrap();
-        assert_eq!(resolved.command, "kiro-cli chat");
-    }
-
-    #[test]
-    fn test_resolve_pane_command_kiro_with_chat_no_duplicate() {
-        // agent: "kiro-cli chat", no prompt -> stays "kiro-cli chat"
-        let result = resolve_pane_command(
-            Some("<agent>"),
-            true,
-            None,
-            Path::new("/tmp"),
-            Some("kiro-cli chat"),
-            "/bin/zsh",
-            None,
-        );
-        let resolved = result.unwrap();
-        assert_eq!(resolved.command, "kiro-cli chat");
-    }
-
-    #[test]
-    fn test_resolve_pane_command_kiro_no_chat_on_vim() {
-        // agent: kiro-cli but pane command is vim -> no chat inserted
-        let result = resolve_pane_command(
-            Some("vim"),
-            true,
-            None,
-            Path::new("/tmp"),
-            Some("kiro-cli"),
-            "/bin/zsh",
-            None,
-        );
-        let resolved = result.unwrap();
-        assert_eq!(resolved.command, "vim");
-    }
-
-    #[test]
-    fn test_resolve_pane_command_kiro_with_prompt() {
-        // agent: kiro-cli, with prompt -> "kiro-cli chat "$(cat PROMPT.md)""
-        let prompt = PathBuf::from("/tmp/worktree/PROMPT.md");
-        let working_dir = PathBuf::from("/tmp/worktree");
-        let result = resolve_pane_command(
-            Some("<agent>"),
-            true,
-            Some(&prompt),
-            &working_dir,
-            Some("kiro-cli"),
-            "/bin/zsh",
-            None,
-        );
-        let resolved = result.unwrap();
-        assert!(resolved.prompt_injected);
-        assert_eq!(resolved.command, " kiro-cli chat \"$(cat PROMPT.md)\"");
-    }
-
-    #[test]
-    fn test_resolve_pane_command_kiro_with_flags_inserts_chat() {
-        // agent: "kiro-cli --verbose" -> should become "kiro-cli chat --verbose"
-        let result = resolve_pane_command(
-            Some("<agent>"),
-            true,
-            None,
-            Path::new("/tmp"),
-            Some("kiro-cli --verbose"),
-            "/bin/zsh",
-            None,
-        );
-        let resolved = result.unwrap();
+        )
+        .unwrap();
         assert_eq!(resolved.command, "kiro-cli chat --verbose");
     }
 
-    // --- needs_default_subcommand tests ---
-
     #[test]
-    fn test_needs_default_subcommand_empty() {
-        assert!(needs_default_subcommand("", "chat"));
+    fn resolve_structured_pane_command_preserves_existing_subcommand() {
+        let config = config_with_agent("kiro-cli chat --model foo");
+        let resolved = resolve_pane_command_with_config(
+            Some("<agent>"),
+            true,
+            None,
+            Path::new("/tmp"),
+            &config,
+            None,
+            "/bin/zsh",
+        )
+        .unwrap();
+        assert_eq!(resolved.command, "kiro-cli chat --model foo");
     }
 
     #[test]
-    fn test_needs_default_subcommand_already_present() {
-        assert!(!needs_default_subcommand("chat", "chat"));
-        assert!(!needs_default_subcommand("chat --model foo", "chat"));
+    fn resolve_structured_pane_command_preserves_other_subcommand() {
+        let config = config_with_agent("kiro-cli login");
+        let resolved = resolve_pane_command_with_config(
+            Some("<agent>"),
+            true,
+            None,
+            Path::new("/tmp"),
+            &config,
+            None,
+            "/bin/zsh",
+        )
+        .unwrap();
+        assert_eq!(resolved.command, "kiro-cli login");
     }
 
     #[test]
-    fn test_needs_default_subcommand_flag() {
-        assert!(needs_default_subcommand("--verbose", "chat"));
-        assert!(needs_default_subcommand("-v", "chat"));
+    fn resolve_structured_pane_command_handles_env_wrapped_kiro() {
+        let prompt = PathBuf::from("/tmp/worktree/PROMPT.md");
+        let working_dir = PathBuf::from("/tmp/worktree");
+        let mut config = config_with_agent("kiro-env");
+        config.agents.insert(
+            "kiro-env".to_string(),
+            crate::config::AgentEntry {
+                command: Some("env FOO=bar kiro-cli".to_string()),
+                agent_type: Some("kiro-cli".to_string()),
+                args: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+            },
+        );
+        let resolved = resolve_pane_command_with_config(
+            Some("<agent>"),
+            true,
+            Some(&prompt),
+            &working_dir,
+            &config,
+            None,
+            "/bin/zsh",
+        )
+        .unwrap();
+        assert_eq!(
+            resolved.command,
+            " env FOO=bar kiro-cli chat \"$(cat PROMPT.md)\""
+        );
     }
 
     #[test]
-    fn test_needs_default_subcommand_other_subcommand() {
-        assert!(!needs_default_subcommand("login", "chat"));
-        assert!(!needs_default_subcommand("agent list", "chat"));
+    fn resolve_structured_pane_command_handles_quoted_env_values() {
+        let prompt = PathBuf::from("/tmp/worktree/PROMPT.md");
+        let working_dir = PathBuf::from("/tmp/worktree");
+        let mut config = config_with_agent("cc-env");
+        config.agents.insert(
+            "cc-env".to_string(),
+            crate::config::AgentEntry {
+                command: Some("claude".to_string()),
+                agent_type: Some("claude".to_string()),
+                args: Vec::new(),
+                env: std::collections::BTreeMap::from([(
+                    "FOO".to_string(),
+                    crate::config::AgentEnvValue::Literal("bar baz".to_string()),
+                )]),
+            },
+        );
+        let mut resolved = resolve_pane_command_with_config(
+            Some("<agent>"),
+            true,
+            Some(&prompt),
+            &working_dir,
+            &config,
+            None,
+            "/bin/zsh",
+        )
+        .unwrap();
+        let agent = resolved.selected_agent.as_mut().unwrap();
+        agent
+            .command
+            .prepend_args_fragment("--dangerously-skip-permissions");
+        assert_eq!(
+            resolved.render_command(),
+            " env FOO='bar baz' claude --dangerously-skip-permissions -- \"$(cat PROMPT.md)\""
+        );
+    }
+
+    #[test]
+    fn resolve_structured_pane_command_appends_codex_resume_after_args() {
+        let mut config = config_with_agent("codex-mini");
+        config.agents.insert(
+            "codex-mini".to_string(),
+            crate::config::AgentEntry {
+                command: Some("codex".to_string()),
+                agent_type: Some("codex".to_string()),
+                args: vec!["exec".to_string(), "-m".to_string(), "mini".to_string()],
+                env: std::collections::BTreeMap::new(),
+            },
+        );
+        let mut resolved = resolve_pane_command_with_config(
+            Some("<agent>"),
+            true,
+            None,
+            Path::new("/tmp"),
+            &config,
+            None,
+            "/bin/zsh",
+        )
+        .unwrap();
+        let agent = resolved.selected_agent.as_mut().unwrap();
+        agent.command.append_args_fragment("resume --last");
+        assert_eq!(
+            resolved.render_command(),
+            "codex exec -m mini resume --last"
+        );
+    }
+
+    #[test]
+    fn resolve_pane_command_expands_agent_placeholder_with_args() {
+        let config = config_with_agent("claude");
+        let resolved = resolve_pane_command_with_config(
+            Some("<agent> --model sonnet"),
+            true,
+            None,
+            Path::new("/tmp"),
+            &config,
+            None,
+            "/bin/zsh",
+        )
+        .unwrap();
+        assert_eq!(resolved.render_command(), "claude --model sonnet");
+    }
+
+    #[test]
+    fn resolve_pane_command_expands_named_agent_placeholder_with_args() {
+        let mut config = config_with_agent("claude");
+        config.agents.insert(
+            "cc-work".to_string(),
+            crate::config::AgentEntry {
+                command: Some("claude".to_string()),
+                agent_type: Some("claude".to_string()),
+                args: vec!["--model".to_string(), "opus".to_string()],
+                env: std::collections::BTreeMap::new(),
+            },
+        );
+        let resolved = resolve_pane_command_with_config(
+            Some("<agent:cc-work> --verbose"),
+            true,
+            None,
+            Path::new("/tmp"),
+            &config,
+            None,
+            "/bin/zsh",
+        )
+        .unwrap();
+        assert_eq!(resolved.render_command(), "claude --model opus --verbose");
+    }
+
+    #[test]
+    fn resolve_pane_command_preserves_shell_syntax_in_manual_agent_commands() {
+        let config = config_with_agent("claude");
+        let resolved = resolve_pane_command_with_config(
+            Some("claude --model sonnet > out.txt"),
+            true,
+            None,
+            Path::new("/tmp"),
+            &config,
+            None,
+            "/bin/zsh",
+        )
+        .unwrap();
+        assert_eq!(resolved.render_command(), "claude --model sonnet > out.txt");
+    }
+
+    #[test]
+    fn resolve_pane_command_preserves_config_env_for_manual_agent_commands() {
+        let mut config = config_with_agent("cc-env");
+        config.agents.insert(
+            "cc-env".to_string(),
+            crate::config::AgentEntry {
+                command: Some("claude".to_string()),
+                agent_type: Some("claude".to_string()),
+                args: Vec::new(),
+                env: std::collections::BTreeMap::from([(
+                    "API_KEY".to_string(),
+                    crate::config::AgentEnvValue::Literal("secret".to_string()),
+                )]),
+            },
+        );
+        let resolved = resolve_pane_command_with_config(
+            Some("claude --verbose"),
+            true,
+            None,
+            Path::new("/tmp"),
+            &config,
+            None,
+            "/bin/zsh",
+        )
+        .unwrap();
+        assert_eq!(
+            resolved.render_command(),
+            "env API_KEY=secret claude --verbose"
+        );
     }
 }

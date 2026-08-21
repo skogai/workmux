@@ -12,14 +12,20 @@
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::StatusCheck;
+use crate::agent_setup::json_config::{
+    self, EmptyJsonRoot, JsonHookInstallSpec, JsonHookUninstallSpec,
+};
 
 /// Hooks configuration embedded at compile time.
-const HOOKS_JSON: &str = include_str!("../../.codex/hooks/workmux-status.json");
+const HOOKS_JSON: &str = include_str!("../../resources/codex/hooks/workmux-status.json");
 
 fn codex_dir() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("CODEX_CONFIG_DIR") {
+        return Some(PathBuf::from(dir));
+    }
     home::home_dir().map(|h| h.join(".codex"))
 }
 
@@ -35,62 +41,86 @@ pub fn detect() -> Option<&'static str> {
     None
 }
 
-/// Check if workmux hooks are installed in Codex hooks.json.
+/// Check if all workmux hooks are installed in Codex hooks.json.
 pub fn check() -> Result<StatusCheck> {
     let Some(path) = hooks_path() else {
         return Ok(StatusCheck::NotInstalled);
     };
 
+    check_at(&path)
+}
+
+fn check_at(path: &Path) -> Result<StatusCheck> {
     if !path.exists() {
         return Ok(StatusCheck::NotInstalled);
     }
 
-    let content = fs::read_to_string(&path).context("Failed to read ~/.codex/hooks.json")?;
+    let content = fs::read_to_string(path).context("Failed to read ~/.codex/hooks.json")?;
     let config: Value =
         serde_json::from_str(&content).context("~/.codex/hooks.json is not valid JSON")?;
 
-    if has_workmux_hooks(&config) {
+    let required = [
+        ("UserPromptSubmit", "working"),
+        ("PermissionRequest", "waiting"),
+        ("PostToolUse", "working"),
+        ("SubagentStart", "working"),
+        ("SubagentStop", "working"),
+        ("Stop", "done"),
+    ];
+
+    if required
+        .iter()
+        .all(|(event, status)| has_status_hook(&config, event, status))
+    {
         Ok(StatusCheck::Installed)
     } else {
         Ok(StatusCheck::NotInstalled)
     }
 }
 
-/// Check if the hooks object contains any workmux set-window-status commands.
-fn has_workmux_hooks(config: &Value) -> bool {
-    let Some(hooks) = config.get("hooks").and_then(|v| v.as_object()) else {
-        return false;
-    };
-
-    for (_event, groups) in hooks {
-        let Some(groups_arr) = groups.as_array() else {
-            continue;
-        };
-        for group in groups_arr {
-            let Some(hook_list) = group.get("hooks").and_then(|v| v.as_array()) else {
-                continue;
-            };
-            for hook in hook_list {
-                if let Some(cmd) = hook.get("command").and_then(|v| v.as_str())
-                    && cmd.contains("workmux set-window-status")
-                {
-                    return true;
-                }
-            }
-        }
-    }
-
-    false
+fn has_status_hook(config: &Value, event: &str, status: &str) -> bool {
+    let expected = format!("workmux set-window-status {status}");
+    config["hooks"][event]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|group| group.get("hooks").and_then(Value::as_array))
+        .flatten()
+        .filter_map(|hook| hook.get("command").and_then(Value::as_str))
+        .any(|command| command.contains(&expected))
 }
 
-/// Load the hooks portion from the embedded config.
+/// Remove workmux hooks from Codex hooks.json.
+///
+/// Removes only workmux hook entries from hooks.json. If the file
+/// becomes empty of all hooks, deletes it entirely. Preserves any
+/// user-configured hooks from other tools.
+pub fn uninstall() -> Result<String> {
+    let Some(path) = hooks_path() else {
+        return Ok("Codex dir not found, nothing to uninstall".to_string());
+    };
+    uninstall_at(path)
+}
+
+fn uninstall_at(path: PathBuf) -> Result<String> {
+    json_config::json_hook_uninstall(
+        &path,
+        &JsonHookUninstallSpec {
+            messages: json_config::JsonHookUninstallMessages {
+                file_missing: "No Codex hooks.json found",
+                not_found: "No workmux hooks found in Codex hooks.json",
+                soft_read_error: None,
+                soft_parse_error: None,
+            },
+            delete_if_no_hooks_remain: true,
+            remove_plugins: false,
+            soft_errors: false,
+        },
+    )
+}
+
 fn load_hooks() -> Result<Value> {
-    let config: Value =
-        serde_json::from_str(HOOKS_JSON).expect("embedded hooks config is valid JSON");
-    config
-        .get("hooks")
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("hooks config missing hooks key"))
+    json_config::hooks_from_embedded(HOOKS_JSON, "hooks config missing hooks key")
 }
 
 fn config_toml_path() -> Option<PathBuf> {
@@ -170,6 +200,58 @@ fn has_hooks_feature_key(content: &str) -> bool {
     })
 }
 
+fn normalize_subagent_stop_status(config: &mut Value) -> bool {
+    let Some(groups) = config["hooks"]["SubagentStop"].as_array_mut() else {
+        return false;
+    };
+
+    let mut modified = false;
+    for hook in groups
+        .iter_mut()
+        .filter_map(|group| group.get_mut("hooks").and_then(Value::as_array_mut))
+        .flatten()
+    {
+        let Some(command) = hook.get_mut("command") else {
+            continue;
+        };
+        if command.as_str() == Some("workmux set-window-status done") {
+            *command = Value::String("workmux set-window-status working".to_string());
+            modified = true;
+        }
+    }
+    modified
+}
+
+fn normalize_installed_hooks(path: &Path) -> Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+
+    let content = fs::read_to_string(path).context("Failed to read ~/.codex/hooks.json")?;
+    let mut config: Value =
+        serde_json::from_str(&content).context("~/.codex/hooks.json is not valid JSON")?;
+    if normalize_subagent_stop_status(&mut config) {
+        let output = serde_json::to_string_pretty(&config)?;
+        fs::write(path, output + "\n").context("Failed to write ~/.codex/hooks.json")?;
+    }
+    Ok(())
+}
+
+fn install_hooks_at(path: &Path) -> Result<()> {
+    normalize_installed_hooks(path)?;
+    json_config::json_hook_install(
+        path,
+        &load_hooks()?,
+        &JsonHookInstallSpec {
+            read_context: "Failed to read ~/.codex/hooks.json",
+            parse_context: "~/.codex/hooks.json is not valid JSON",
+            write_context: "Failed to write ~/.codex/hooks.json",
+            mkdir_context: "Failed to create ~/.codex/ directory",
+            empty_root: EmptyJsonRoot::HooksObject,
+        },
+    )
+}
+
 /// Install workmux hooks into `~/.codex/hooks.json`.
 ///
 /// Merges hook groups into existing hooks without clobbering or creating
@@ -177,58 +259,7 @@ fn has_hooks_feature_key(content: &str) -> bool {
 pub fn install() -> Result<String> {
     let path = hooks_path().ok_or_else(|| anyhow::anyhow!("Could not determine home directory"))?;
 
-    // Read existing config or start fresh
-    let mut config: Value = if path.exists() {
-        let content = fs::read_to_string(&path).context("Failed to read ~/.codex/hooks.json")?;
-        serde_json::from_str(&content).context("~/.codex/hooks.json is not valid JSON")?
-    } else {
-        // Ensure ~/.codex/ directory exists
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).context("Failed to create ~/.codex/ directory")?;
-        }
-        serde_json::json!({ "hooks": {} })
-    };
-
-    let hooks_to_add = load_hooks()?;
-
-    // Ensure config.hooks exists as an object
-    let config_obj = config
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("hooks.json root is not an object"))?;
-
-    if !config_obj.contains_key("hooks") {
-        config_obj.insert("hooks".to_string(), Value::Object(serde_json::Map::new()));
-    }
-
-    let existing_hooks = config_obj
-        .get_mut("hooks")
-        .and_then(|v| v.as_object_mut())
-        .ok_or_else(|| anyhow::anyhow!("hooks.json hooks is not an object"))?;
-
-    // Merge each hook event, deduplicating by value equality
-    let hooks_map = hooks_to_add.as_object().expect("hooks is an object");
-    for (event, hook_groups) in hooks_map {
-        let Some(new_groups) = hook_groups.as_array() else {
-            continue;
-        };
-
-        if let Some(existing_groups) = existing_hooks.get_mut(event) {
-            let arr = existing_groups
-                .as_array_mut()
-                .ok_or_else(|| anyhow::anyhow!("hooks.{event} is not an array"))?;
-            for group in new_groups {
-                if !arr.contains(group) {
-                    arr.push(group.clone());
-                }
-            }
-        } else {
-            existing_hooks.insert(event.clone(), hook_groups.clone());
-        }
-    }
-
-    // Write back with pretty formatting
-    let output = serde_json::to_string_pretty(&config)?;
-    fs::write(&path, output + "\n").context("Failed to write ~/.codex/hooks.json")?;
+    install_hooks_at(&path)?;
 
     // Ensure hooks feature flag is enabled in config.toml
     let feature_msg = match ensure_hooks_feature_flag() {
@@ -244,7 +275,6 @@ pub fn install() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn test_hooks_json_is_valid() {
@@ -252,49 +282,18 @@ mod tests {
             serde_json::from_str(HOOKS_JSON).expect("embedded hooks config is valid JSON");
         let hooks = parsed.get("hooks").unwrap().as_object().unwrap();
         assert!(hooks.contains_key("UserPromptSubmit"));
+        assert!(hooks.contains_key("PermissionRequest"));
         assert!(hooks.contains_key("PostToolUse"));
+        assert!(hooks.contains_key("SubagentStart"));
+        assert!(hooks.contains_key("SubagentStop"));
         assert!(hooks.contains_key("Stop"));
     }
 
     #[test]
-    fn test_hooks_json_contains_workmux_command() {
-        assert!(HOOKS_JSON.contains("workmux set-window-status"));
-    }
-
-    #[test]
-    fn test_has_workmux_hooks_empty() {
-        let config = json!({});
-        assert!(!has_workmux_hooks(&config));
-    }
-
-    #[test]
-    fn test_has_workmux_hooks_present() {
-        let config = json!({
-            "hooks": {
-                "Stop": [{
-                    "hooks": [{
-                        "type": "command",
-                        "command": "workmux set-window-status done"
-                    }]
-                }]
-            }
-        });
-        assert!(has_workmux_hooks(&config));
-    }
-
-    #[test]
-    fn test_has_workmux_hooks_other_hooks_only() {
-        let config = json!({
-            "hooks": {
-                "Stop": [{
-                    "hooks": [{
-                        "type": "command",
-                        "command": "python3 my-script.py"
-                    }]
-                }]
-            }
-        });
-        assert!(!has_workmux_hooks(&config));
+    fn test_hooks_json_contains_workmux_commands() {
+        assert!(HOOKS_JSON.contains("workmux set-window-status working"));
+        assert!(HOOKS_JSON.contains("workmux set-window-status waiting"));
+        assert!(HOOKS_JSON.contains("workmux set-window-status done"));
     }
 
     #[test]
@@ -302,114 +301,103 @@ mod tests {
         let hooks = load_hooks().unwrap();
         let obj = hooks.as_object().unwrap();
         assert!(obj.contains_key("UserPromptSubmit"));
+        assert!(obj.contains_key("PermissionRequest"));
         assert!(obj.contains_key("PostToolUse"));
+        assert!(obj.contains_key("SubagentStart"));
+        assert!(obj.contains_key("SubagentStop"));
         assert!(obj.contains_key("Stop"));
     }
 
     #[test]
-    fn test_merge_into_empty_config() {
-        let mut config = json!({ "hooks": {} });
-        let hooks_to_add = load_hooks().unwrap();
-        let hooks_map = hooks_to_add.as_object().unwrap();
+    fn test_install_normalizes_subagent_stop_status() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("hooks.json");
+        let mut config: Value = serde_json::from_str(HOOKS_JSON).unwrap();
+        config["hooks"]["SubagentStop"][0]["hooks"][0]["command"] =
+            Value::String("workmux set-window-status done".to_string());
+        config["hooks"]["SubagentStop"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "hooks": [{
+                    "type": "command",
+                    "command": "python3 my-hook.py"
+                }]
+            }));
+        fs::write(&path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
 
-        let existing_hooks = config.get_mut("hooks").unwrap().as_object_mut().unwrap();
+        install_hooks_at(&path).unwrap();
+        install_hooks_at(&path).unwrap();
 
-        for (event, hook_groups) in hooks_map {
-            existing_hooks.insert(event.clone(), hook_groups.clone());
-        }
-
-        let hooks = config.get("hooks").unwrap().as_object().unwrap();
-        assert_eq!(hooks.len(), 3);
+        let installed: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(has_status_hook(&installed, "SubagentStop", "working"));
+        assert!(!has_status_hook(&installed, "SubagentStop", "done"));
+        assert!(
+            installed["hooks"]["SubagentStop"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|group| group["hooks"].as_array().unwrap())
+                .any(|hook| hook["command"] == "python3 my-hook.py")
+        );
     }
 
     #[test]
-    fn test_merge_deduplicates() {
-        let mut config = json!({
-            "hooks": {
-                "Stop": [{
-                    "hooks": [{
-                        "type": "command",
-                        "command": "workmux set-window-status done"
-                    }]
-                }]
-            }
-        });
-
-        let hooks_to_add = load_hooks().unwrap();
-        let hooks_map = hooks_to_add.as_object().unwrap();
-
-        let existing_hooks = config.get_mut("hooks").unwrap().as_object_mut().unwrap();
-
-        for (event, hook_groups) in hooks_map {
-            let new_groups = hook_groups.as_array().unwrap();
-            if let Some(existing_groups) = existing_hooks.get_mut(event) {
-                let arr = existing_groups.as_array_mut().unwrap();
-                for group in new_groups {
-                    if !arr.contains(group) {
-                        arr.push(group.clone());
-                    }
-                }
-            } else {
-                existing_hooks.insert(event.clone(), hook_groups.clone());
-            }
-        }
-
-        // Stop should still have exactly 1 group (not duplicated)
-        let stop = config
-            .get("hooks")
+    fn test_check_requires_complete_hooks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("hooks.json");
+        let mut config: Value = serde_json::from_str(HOOKS_JSON).unwrap();
+        config["hooks"]
+            .as_object_mut()
             .unwrap()
-            .get("Stop")
-            .unwrap()
-            .as_array()
-            .unwrap();
-        assert_eq!(stop.len(), 1);
+            .remove("PermissionRequest");
+        fs::write(&path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+
+        assert!(matches!(
+            check_at(&path).unwrap(),
+            StatusCheck::NotInstalled
+        ));
+
+        install_hooks_at(&path).unwrap();
+
+        assert!(matches!(check_at(&path).unwrap(), StatusCheck::Installed));
     }
 
     #[test]
-    fn test_merge_preserves_existing_hooks() {
-        let mut config = json!({
-            "hooks": {
-                "Stop": [{
-                    "hooks": [{
-                        "type": "command",
-                        "command": "python3 my-stop-hook.py"
-                    }]
+    fn test_install_upgrades_legacy_hooks_idempotently() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("hooks.json");
+        let mut config: Value = serde_json::from_str(HOOKS_JSON).unwrap();
+        config["hooks"]
+            .as_object_mut()
+            .unwrap()
+            .remove("PermissionRequest");
+        config["hooks"]["Stop"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "hooks": [{
+                    "type": "command",
+                    "command": "python3 my-hook.py"
                 }]
-            }
-        });
+            }));
+        fs::write(&path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
 
-        let hooks_to_add = load_hooks().unwrap();
-        let hooks_map = hooks_to_add.as_object().unwrap();
+        install_hooks_at(&path).unwrap();
+        install_hooks_at(&path).unwrap();
 
-        let existing_hooks = config.get_mut("hooks").unwrap().as_object_mut().unwrap();
-
-        for (event, hook_groups) in hooks_map {
-            let new_groups = hook_groups.as_array().unwrap();
-            if let Some(existing_groups) = existing_hooks.get_mut(event) {
-                let arr = existing_groups.as_array_mut().unwrap();
-                for group in new_groups {
-                    if !arr.contains(group) {
-                        arr.push(group.clone());
-                    }
-                }
-            } else {
-                existing_hooks.insert(event.clone(), hook_groups.clone());
-            }
-        }
-
-        // Stop should have 2 groups (original + workmux)
-        let stop = config
-            .get("hooks")
-            .unwrap()
-            .get("Stop")
-            .unwrap()
-            .as_array()
-            .unwrap();
-        assert_eq!(stop.len(), 2);
-
-        // All 3 events should be present
-        let hooks = config.get("hooks").unwrap().as_object().unwrap();
-        assert_eq!(hooks.len(), 3);
+        let installed: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(has_status_hook(&installed, "PermissionRequest", "waiting"));
+        let permission_groups = installed["hooks"]["PermissionRequest"].as_array().unwrap();
+        assert_eq!(permission_groups.len(), 1);
+        assert!(
+            installed["hooks"]["Stop"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|group| group["hooks"].as_array().unwrap())
+                .any(|hook| hook["command"] == "python3 my-hook.py")
+        );
     }
 
     #[test]
@@ -456,5 +444,67 @@ mod tests {
     #[test]
     fn test_is_hooks_feature_enabled_no_features_section() {
         assert!(!is_hooks_feature_enabled("[model]\ndefault = \"gpt-4\"\n"));
+    }
+
+    #[test]
+    fn test_uninstall_no_hooks_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hooks_path = tmp.path().join("hooks.json");
+        let result = uninstall_at(hooks_path).unwrap();
+        assert!(result.contains("No Codex hooks.json found"));
+    }
+
+    #[test]
+    fn test_uninstall_removes_hooks_keeps_others() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hooks_path = tmp.path().join("hooks.json");
+        std::fs::write(
+            &hooks_path,
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"workmux set-window-status done"}]},{"hooks":[{"type":"command","command":"python3 my-hook.py"}]}]}}"#,
+        )
+        .unwrap();
+        let result = uninstall_at(hooks_path.clone()).unwrap();
+        assert!(result.contains("Removed workmux hooks"));
+        assert!(hooks_path.exists());
+        let content = std::fs::read_to_string(&hooks_path).unwrap();
+        let config: Value = serde_json::from_str(&content).unwrap();
+        let stop = config["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(stop.len(), 1);
+        assert!(
+            stop[0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .contains("my-hook")
+        );
+    }
+
+    #[test]
+    fn test_uninstall_deletes_file_when_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hooks_path = tmp.path().join("hooks.json");
+        std::fs::write(
+            &hooks_path,
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"workmux set-window-status done"}]}]}}"#,
+        )
+        .unwrap();
+        let result = uninstall_at(hooks_path.clone()).unwrap();
+        assert!(result.contains("no hooks remain"));
+        assert!(!hooks_path.exists());
+    }
+
+    #[test]
+    fn test_uninstall_idempotent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hooks_path = tmp.path().join("hooks.json");
+        std::fs::write(
+            &hooks_path,
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"workmux set-window-status done"}]}]}}"#,
+        )
+        .unwrap();
+        let result1 = uninstall_at(hooks_path.clone()).unwrap();
+        assert!(result1.contains("no hooks remain"));
+        assert!(!hooks_path.exists());
+        let result2 = uninstall_at(hooks_path).unwrap();
+        assert!(result2.contains("No Codex"), "result2: {result2}");
     }
 }

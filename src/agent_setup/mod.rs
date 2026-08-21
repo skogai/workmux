@@ -4,10 +4,16 @@
 //! hooks are installed, and offers to install them. Used by both the
 //! `workmux setup` command and the first-run wizard.
 
+pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod copilot;
+pub mod extension_file;
 pub mod gemini;
+pub mod grok;
+pub mod hooks;
+pub mod json_config;
+pub mod omp;
 pub mod opencode;
 pub mod pi;
 
@@ -16,31 +22,57 @@ use console::style;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, IsTerminal, Write};
+
+use crate::ui::confirm::{self, ConfirmDefault};
+use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 
 /// An agent that supports status tracking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Agent {
+    #[serde(rename = "agy")]
+    Antigravity,
     Claude,
     Codex,
     Copilot,
     Gemini,
+    Grok,
     OpenCode,
     Pi,
+    #[serde(rename = "omp")]
+    Omp,
 }
 
 impl Agent {
     pub fn name(&self) -> &'static str {
         match self {
+            Agent::Antigravity => "Antigravity CLI",
             Agent::Claude => "Claude Code",
             Agent::Codex => "Codex",
             Agent::Copilot => "Copilot CLI",
             Agent::Gemini => "Gemini CLI",
+            Agent::Grok => "Grok",
             Agent::OpenCode => "OpenCode",
             Agent::Pi => "pi",
+            Agent::Omp => "Oh My Pi",
         }
+    }
+
+    /// All known agent variants. Used by uninstall to attempt cleanup
+    /// even when the agent CLI is no longer detected.
+    pub fn all() -> Vec<Agent> {
+        vec![
+            Agent::Antigravity,
+            Agent::Claude,
+            Agent::Codex,
+            Agent::Copilot,
+            Agent::Gemini,
+            Agent::Grok,
+            Agent::OpenCode,
+            Agent::Pi,
+            Agent::Omp,
+        ]
     }
 }
 
@@ -76,6 +108,18 @@ pub fn check_all() -> Vec<AgentCheck> {
         };
         results.push(AgentCheck {
             agent: Agent::Claude,
+            reason,
+            status,
+        });
+    }
+
+    if let Some(reason) = antigravity::detect() {
+        let status = match antigravity::check() {
+            Ok(s) => s,
+            Err(e) => StatusCheck::Error(e.to_string()),
+        };
+        results.push(AgentCheck {
+            agent: Agent::Antigravity,
             reason,
             status,
         });
@@ -117,6 +161,18 @@ pub fn check_all() -> Vec<AgentCheck> {
         });
     }
 
+    if let Some(reason) = grok::detect() {
+        let status = match grok::check() {
+            Ok(s) => s,
+            Err(e) => StatusCheck::Error(e.to_string()),
+        };
+        results.push(AgentCheck {
+            agent: Agent::Grok,
+            reason,
+            status,
+        });
+    }
+
     if let Some(reason) = pi::detect() {
         let status = match pi::check() {
             Ok(s) => s,
@@ -124,6 +180,18 @@ pub fn check_all() -> Vec<AgentCheck> {
         };
         results.push(AgentCheck {
             agent: Agent::Pi,
+            reason,
+            status,
+        });
+    }
+
+    if let Some(reason) = omp::detect() {
+        let status = match omp::check() {
+            Ok(s) => s,
+            Err(e) => StatusCheck::Error(e.to_string()),
+        };
+        results.push(AgentCheck {
+            agent: Agent::Omp,
             reason,
             status,
         });
@@ -147,12 +215,30 @@ pub fn check_all() -> Vec<AgentCheck> {
 /// Install status tracking for the given agent.
 pub fn install(agent: Agent) -> Result<String> {
     match agent {
+        Agent::Antigravity => antigravity::install(),
         Agent::Claude => claude::install(),
         Agent::Codex => codex::install(),
         Agent::Copilot => copilot::install(),
         Agent::Gemini => gemini::install(),
+        Agent::Grok => grok::install(),
         Agent::OpenCode => opencode::install(),
         Agent::Pi => pi::install(),
+        Agent::Omp => omp::install(),
+    }
+}
+
+/// Remove status tracking hooks for the given agent.
+pub fn uninstall_one(agent: Agent) -> Result<String> {
+    match agent {
+        Agent::Antigravity => antigravity::uninstall(),
+        Agent::Claude => claude::uninstall(),
+        Agent::Codex => codex::uninstall(),
+        Agent::Copilot => copilot::uninstall(),
+        Agent::Gemini => gemini::uninstall(),
+        Agent::Grok => grok::uninstall(),
+        Agent::OpenCode => opencode::uninstall(),
+        Agent::Pi => pi::uninstall(),
+        Agent::Omp => omp::uninstall(),
     }
 }
 
@@ -233,30 +319,6 @@ pub(crate) fn print_description(prefix: &str) {
     );
 }
 
-fn confirm_install() -> Result<bool> {
-    let prompt = format!(
-        "  Install status tracking hooks? {}{}{} ",
-        style("[").bold().cyan(),
-        style("Y/n").bold(),
-        style("]").bold().cyan(),
-    );
-
-    loop {
-        print!("{}", prompt);
-        io::stdout().flush()?;
-
-        let mut input = String::new();
-        io::stdin().read_line(&mut input)?;
-        let answer = input.trim().to_lowercase();
-
-        match answer.as_str() {
-            "" | "y" | "yes" => return Ok(true),
-            "n" | "no" => return Ok(false),
-            _ => println!("    {}", style("Please enter y or n").dim()),
-        }
-    }
-}
-
 fn print_install_result(agent: Agent, result: &Result<String>) {
     match result {
         Ok(msg) => println!("  {} {}", style("✔").green(), msg),
@@ -320,7 +382,7 @@ pub fn prompt_wizard() -> Result<()> {
         print_description(&dim_str);
         println!("{}", dim);
 
-        if confirm_install()? {
+        if confirm::confirm("Install status tracking hooks?", ConfirmDefault::Yes)? {
             install_agents(&needs_hooks);
         } else {
             let agents: Vec<_> = needs_hooks.iter().map(|c| c.agent).collect();
@@ -359,7 +421,7 @@ pub fn prompt_wizard() -> Result<()> {
             );
             println!("{}", dim);
 
-            if confirm_install_skills()? {
+            if confirm::confirm("Install skills?", ConfirmDefault::Yes)? {
                 for agent in &skill_agents {
                     match crate::skills::install_skills(*agent) {
                         Ok(msg) => println!("  {}", msg),
@@ -376,46 +438,29 @@ pub fn prompt_wizard() -> Result<()> {
     Ok(())
 }
 
-fn confirm_install_skills() -> Result<bool> {
-    let prompt = format!(
-        "  Install skills? {}{}{} ",
-        style("[").bold().cyan(),
-        style("Y/n").bold(),
-        style("]").bold().cyan(),
-    );
-
-    loop {
-        print!("{}", prompt);
-        io::stdout().flush()?;
-
-        let mut input = String::new();
-        io::stdin().read_line(&mut input)?;
-        let answer = input.trim().to_lowercase();
-
-        match answer.as_str() {
-            "" | "y" | "yes" => return Ok(true),
-            "n" | "no" => return Ok(false),
-            _ => println!("    {}", style("Please enter y or n").dim()),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn test_agent_name() {
+        assert_eq!(Agent::Antigravity.name(), "Antigravity CLI");
         assert_eq!(Agent::Claude.name(), "Claude Code");
         assert_eq!(Agent::Codex.name(), "Codex");
         assert_eq!(Agent::Copilot.name(), "Copilot CLI");
         assert_eq!(Agent::Gemini.name(), "Gemini CLI");
+        assert_eq!(Agent::Grok.name(), "Grok");
         assert_eq!(Agent::OpenCode.name(), "OpenCode");
         assert_eq!(Agent::Pi.name(), "pi");
+        assert_eq!(Agent::Omp.name(), "Oh My Pi");
     }
 
     #[test]
     fn test_agent_serialization() {
+        assert_eq!(
+            serde_json::to_string(&Agent::Antigravity).unwrap(),
+            "\"agy\""
+        );
         assert_eq!(serde_json::to_string(&Agent::Claude).unwrap(), "\"claude\"");
         assert_eq!(serde_json::to_string(&Agent::Codex).unwrap(), "\"codex\"");
         assert_eq!(
@@ -423,15 +468,19 @@ mod tests {
             "\"copilot\""
         );
         assert_eq!(serde_json::to_string(&Agent::Gemini).unwrap(), "\"gemini\"");
+        assert_eq!(serde_json::to_string(&Agent::Grok).unwrap(), "\"grok\"");
         assert_eq!(
             serde_json::to_string(&Agent::OpenCode).unwrap(),
             "\"opencode\""
         );
         assert_eq!(serde_json::to_string(&Agent::Pi).unwrap(), "\"pi\"");
+        assert_eq!(serde_json::to_string(&Agent::Omp).unwrap(), "\"omp\"");
     }
 
     #[test]
     fn test_agent_deserialization() {
+        let agent: Agent = serde_json::from_str("\"agy\"").unwrap();
+        assert_eq!(agent, Agent::Antigravity);
         let agent: Agent = serde_json::from_str("\"claude\"").unwrap();
         assert_eq!(agent, Agent::Claude);
         let agent: Agent = serde_json::from_str("\"codex\"").unwrap();
@@ -440,10 +489,14 @@ mod tests {
         assert_eq!(agent, Agent::Copilot);
         let agent: Agent = serde_json::from_str("\"gemini\"").unwrap();
         assert_eq!(agent, Agent::Gemini);
+        let agent: Agent = serde_json::from_str("\"grok\"").unwrap();
+        assert_eq!(agent, Agent::Grok);
         let agent: Agent = serde_json::from_str("\"opencode\"").unwrap();
         assert_eq!(agent, Agent::OpenCode);
         let agent: Agent = serde_json::from_str("\"pi\"").unwrap();
         assert_eq!(agent, Agent::Pi);
+        let agent: Agent = serde_json::from_str("\"omp\"").unwrap();
+        assert_eq!(agent, Agent::Omp);
     }
 
     #[test]
@@ -470,13 +523,15 @@ mod tests {
         state.declined.insert(Agent::Codex);
         state.declined.insert(Agent::OpenCode);
         state.declined.insert(Agent::Pi);
+        state.declined.insert(Agent::Omp);
 
         let json = serde_json::to_string_pretty(&state).unwrap();
         let deserialized: SetupState = serde_json::from_str(&json).unwrap();
-        assert_eq!(deserialized.declined.len(), 4);
+        assert_eq!(deserialized.declined.len(), 5);
         assert!(deserialized.declined.contains(&Agent::Claude));
         assert!(deserialized.declined.contains(&Agent::Codex));
         assert!(deserialized.declined.contains(&Agent::OpenCode));
+        assert!(deserialized.declined.contains(&Agent::Omp));
     }
 
     #[test]

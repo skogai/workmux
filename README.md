@@ -40,13 +40,8 @@ quick overview.
 ![workmux screenshot](https://raw.githubusercontent.com/raine/workmux/refs/heads/main/meta/screenshot_20260329_165534.webp)
 
 > [!TIP]
-> [consult-llm](https://github.com/raine/consult-llm) pairs naturally with
-> workmux: let your agents consult another AI model to plan architecture,
-> review changes, debate approaches, or get unstuck on tricky bugs without
-> leaving the worktree.
->
-> See [How to orchestrate large coding tasks without context bloat](https://raine.dev/blog/phased-implement-workflow/)
-> for a workflow that combines workmux and consult-llm.
+> I'm building [aven](https://github.com/raine/aven), a local-first task manager
+> for power users and agents.
 
 ## Why workmux?
 
@@ -109,6 +104,16 @@ New to worktrees? See [Why git worktrees?](#why-git-worktrees)
 > "I have to mention workmux at every opportunity because it's the perfect glue
 > between worktrees, agents and tmux windows."  
 > — @dedbrizz [🔗](https://www.threads.com/@dedbrizz/post/DVt1DtLkr_l)
+
+> "Since I discovered workmux I'm cooking. Amazing parallel-agent driver if you
+> like tmux and want to keep your config."  
+> — @MatijaSosic [🔗](https://x.com/MatijaSosic/status/2080022087281127659)
+
+> "Using workmux with a well-configured tmux has been a breath of fresh air"  
+> — @sbeirakh_il [🔗](https://x.com/sbeirakh_il/status/2080279929778733305)
+
+> "I've been using it for about a month now, and it's been nothing but great."  
+> — @gabrielrockson_ [🔗](https://x.com/gabrielrockson_/status/2080386326566736189)
 
 ## Installation
 
@@ -212,10 +217,10 @@ Project settings override global settings. When you run workmux from a
 subdirectory, it walks upward to find the nearest `.workmux.yaml`, allowing
 nested configs for monorepos. See the
 [Monorepos guide](https://workmux.raine.dev/guide/monorepos#nested-configuration)
-for details. For `post_create` and file operation lists (`files.copy`,
-`files.symlink`), you can use `"<global>"` to include global values alongside
-project-specific ones. Other settings like `panes` are replaced entirely when
-defined in the project config.
+for details. For hook lists (`post_create`, `pre_merge`, `pre_remove`) and file
+operation lists (`files.copy`, `files.symlink`), you can use `"<global>"` to
+include global values alongside project-specific ones. Other settings like
+`panes` are replaced entirely when defined in the project config.
 
 ### Global configuration example
 
@@ -269,15 +274,22 @@ customize.
 | Option           | Description                                                                                           | Default                     |
 | ---------------- | ----------------------------------------------------------------------------------------------------- | --------------------------- |
 | `main_branch`    | Branch to merge into                                                                                  | Auto-detected               |
-| `base_branch`    | Default base branch for new worktrees                                                                 | Current branch              |
+| `base_branch`    | Default base ref for new worktrees, or `auto` for the effective main branch                           | Current branch              |
 | `worktree_dir`   | Directory for worktrees (absolute or relative). Supports `~` and `{project}`.                         | `<project>__worktrees/`     |
-| `window_prefix`  | Prefix for tmux window/session names                                                                  | `wm-`                       |
-| `mode`           | Tmux mode (`window` or `session`)                                                                     | `window`                    |
-| `agent`          | Default agent for `<agent>` placeholder                                                               | `claude`                    |
+| `window_prefix`    | Prefix for tmux window/session names                                                                  | `wm-`                       |
+| `mode`             | Tmux mode (`window` or `session`)                                                                     | `window`                    |
+| `window_placement` | New tmux window placement (`after_current` or `rightmost`)                                            | `after_current`             |
+| `agent`            | Default agent for `<agent>` placeholder                                                               | `claude`                    |
 | `agents`         | Named agent commands ([docs](https://workmux.raine.dev/guide/agents#named-agents), global-only)       | `{}`                        |
 | `merge_strategy` | Default merge strategy (`merge`, `rebase`, `squash`)                                                  | `merge`                     |
 | `merge_keep`     | Keep resources after `workmux merge` by default                                                       | `false`                     |
 | `theme`          | Dashboard color scheme ([custom colors](https://workmux.raine.dev/guide/configuration#custom-colors)) | `default` (auto dark/light) |
+
+Set `base_branch: auto` to create independent work streams from each repository's
+effective main branch. Workmux uses configured `main_branch`, then the local
+`origin/HEAD`, `main`, or `master`. Detection uses local Git state and does not
+fetch. Omitting `base_branch` continues to create branches from the checked-out
+branch.
 
 #### Naming options
 
@@ -294,15 +306,17 @@ customize.
 
 #### Panes
 
-Define your tmux pane layout with the `panes` array. For multiple windows in
+Define your multiplexer pane layout with the `panes` array. For multiple windows in
 session mode, use [`windows`](#multiple-windows-per-session) instead (they are
 mutually exclusive).
 
 ```yaml
 panes:
   - command: <agent>
+    name: agent
     focus: true
   - command: npm run dev
+    name: dev
     split: horizontal
     size: 15
 ```
@@ -311,6 +325,7 @@ Each pane supports:
 
 | Option       | Description                                                    | Default |
 | ------------ | -------------------------------------------------------------- | ------- |
+| `name`       | Pane display name (currently applied by the Zellij backend)    | —       |
 | `command`    | Command to run (see [agent placeholders](#agent-placeholders)) | Shell   |
 | `focus`      | Whether this pane receives focus                               | `false` |
 | `zoom`       | Zoom pane to fullscreen (implies `focus: true`)                | `false` |
@@ -323,8 +338,8 @@ Each pane supports:
 - `<agent>`: resolves to the configured agent (from `agent` config or `--agent`
   flag)
 
-Built-in agents (`claude`, `gemini`, `codex`, `opencode`, `kiro-cli`, `vibe`,
-`pi`) are auto-detected when used as literal commands and receive prompt
+Built-in agents (`claude`, `gemini`, `agy`, `codex`, `opencode`, `kiro-cli`, `vibe`,
+`pi`, `omp`, `grok`) are auto-detected when used as literal commands and receive prompt
 injection automatically, without needing the `<agent>` placeholder or a matching
 `agent` config:
 
@@ -339,6 +354,9 @@ panes:
 Each agent receives the prompt (via `-p`/`-P`/`-e`) using the correct format for
 that agent. Auto-detection matches the executable name regardless of flags or
 path.
+
+Antigravity CLI support covers command detection, prompt injection, and status
+tracking via lifecycle hooks installed by `workmux setup`.
 
 #### Named layouts
 
@@ -520,6 +538,7 @@ alias wm='workmux'
 
 - [`add`](#workmux-add-branch-name) - Create a new worktree and tmux window
 - [`merge`](#workmux-merge-branch-name) - Merge a branch and clean up everything
+- [`rebase`](#workmux-rebase-name) - Rebase a worktree branch onto its base branch
 - [`remove`](#workmux-remove-name-alias-rm) - Remove worktrees without merging
 - [`list`](#workmux-list) - List all worktrees with status
 - [`open`](#workmux-open-name) - Open a tmux window for an existing worktree
@@ -529,6 +548,7 @@ alias wm='workmux'
 - [`path`](#workmux-path-name) - Get the filesystem path of a worktree
 - [`dashboard`](#workmux-dashboard) - Show TUI dashboard of all active agents
 - [`sidebar`](#workmux-sidebar) - Toggle a compact agent status sidebar in tmux
+- [`reap-agents`](#workmux-reap-agents) - Exit tracked agent processes older than a threshold
 - [`config edit`](#workmux-config-edit) - Edit the global configuration file
 - [`init`](#workmux-init) - Generate configuration file
 - [`sandbox`](#workmux-sandbox) - Manage sandbox backends (container/Lima)
@@ -551,11 +571,13 @@ immediately. If the branch doesn't exist, it will be created automatically.
 #### Options
 
 - `--base <branch|commit|tag>`: Specify a base branch, commit, or tag to branch
-  from when creating a new branch. Overrides `base_branch` config. Defaults to
-  `base_branch` from config, then the currently checked out branch.
-- `--pr <number>`: Checkout a GitHub pull request by its number into a new
-  worktree.
+  from when creating a new branch. Overrides `base_branch` config. The config
+  value `auto` uses the effective main branch. Without either setting, workmux
+  uses the currently checked out branch.
+- `--pr <number|url>`: Checkout a GitHub pull request by its number or full URL
+  into a new worktree.
   - Requires the `gh` command-line tool to be installed and authenticated.
+  - URLs use the form `https://github.com/<owner>/<repository>/pull/<number>`.
   - The local branch name defaults to the PR's head branch name, but can be
     overridden (e.g., `workmux add custom-name --pr 123`).
   - If that local branch already exists and has no worktree, it is reused.
@@ -598,12 +620,15 @@ immediately. If the branch doesn't exist, it will be created automatically.
   know or care whether the worktree already exists.
 - `-s, --session`: Create a tmux session instead of a window. See
   [Session mode](#session-mode) for details.
+- `--dry-run`: Print the resolved worktree path, branch, base, multiplexer
+  target, file operations, and post-create hooks without creating or modifying
+  anything.
 - `--config <path>`: Use an alternate config file for this invocation. Still
   merges with global config.
 - `--fork`: Fork the last conversation from the current worktree into the new
   one. The agent resumes with the forked conversation context. Use
   `--fork=<session-id>` to fork a specific session (prefix matching supported).
-  Currently supports Claude Code.
+  Supports Claude Code and Codex.
 
 #### Skip options
 
@@ -631,6 +656,13 @@ These options allow you to skip expensive setup steps when they're not needed
 6. Sets up your configured tmux pane layout
 7. Automatically switches your tmux client to the new window
 
+In tmux window mode without `--parent-session`, `$TMUX_PANE` identifies the
+calling pane and its parent session. When `$TMUX_PANE` is absent or stale,
+workmux uses live pane working directories when their closest matches identify
+one session. A tmux server with one session is the final fallback. Remaining
+ambiguity requires `--parent-session <name>`. The working directory selects the
+Git repository and only provides conservative evidence for tmux placement.
+
 #### Examples
 
 ##### Basic usage
@@ -651,6 +683,9 @@ workmux add origin/user-auth-pr
 # Remote branches with slashes work too (creates local branch "feature/foo")
 workmux add origin/feature/foo
 
+# Preview the resolved plan without creating anything
+workmux add feature/parallel-task --dry-run
+
 # Create a worktree in the background without switching to it
 workmux add feature/parallel-task --background
 
@@ -667,8 +702,8 @@ workmux add my-feature -o
 # Checkout PR #123. The local branch will be named after the PR's branch.
 workmux add --pr 123
 
-# Checkout PR #456 with a custom local branch name
-workmux add fix/api-bug --pr 456
+# Checkout a pull request from its full GitHub URL with a custom local branch
+workmux add --pr https://github.com/raine/workmux/pull/456 fix/api-bug
 
 # Checkout a fork branch using GitHub's owner:branch format (copy from GitHub UI)
 # Creates local branch "someuser-feature-branch" tracking the fork
@@ -733,8 +768,8 @@ done
 
 When you provide a prompt via `--prompt`, `--prompt-file`, or `--prompt-editor`,
 workmux automatically injects the prompt into panes running the configured agent
-command (e.g., `claude`, `codex`, `opencode`, `gemini`, `kiro-cli`, `vibe`,
-`pi`, or whatever you've set via the `agent` config or `--agent` flag) without
+command (e.g., `claude`, `codex`, `opencode`, `gemini`, `agy`, `kiro-cli`, `vibe`,
+`pi`, `omp`, `grok`, or whatever you've set via the `agent` config or `--agent` flag) without
 requiring any `.workmux.yaml` changes:
 
 - Panes with a command matching the configured agent are automatically started
@@ -758,8 +793,8 @@ The `--auto-name` (`-A`) flag generates a branch name from your prompt using an
 LLM. The tool used depends on your configuration:
 
 1. `auto_name.command` is set: uses that command as-is
-2. `config.agent` is a known agent (`claude`, `gemini`, `codex`, `opencode`,
-   `kiro-cli`, `vibe`, `pi`): uses the agent's CLI with a fast/cheap model
+2. `config.agent` is a known agent (`claude`, `gemini`, `agy`, `codex`, `opencode`,
+   `kiro-cli`, `vibe`, `pi`, `omp`): uses the agent's CLI with a fast/cheap model
 3. Neither: falls back to the [`llm`](https://llm.datasette.io/) CLI tool
 
 ##### Usage
@@ -810,6 +845,7 @@ When an agent is configured, these commands are used automatically:
 | `opencode` | `opencode run`                                                           |
 | `kiro-cli` | `kiro-cli chat --no-interactive`                                         |
 | `pi`       | `pi -p`                                                                  |
+| `omp`      | `omp -p`                                                                 |
 
 To override back to `llm` when an agent is configured, set
 `auto_name.command: "llm"`.
@@ -842,7 +878,9 @@ auto_name:
 ```
 
 To use a specific tool, set `auto_name.command`. The command string is split
-into program and arguments, and the composed prompt is piped via stdin.
+into program and arguments, and the composed prompt is piped via stdin. Valid
+Git branch names are preserved, including slash-separated prefixes such as
+`fix/issue-123`.
 
 ```yaml
 auto_name:
@@ -1175,6 +1213,31 @@ workmux merge feature/subtask --into feature/parent
 
 ---
 
+### `workmux rebase [name]`
+
+Rebases a worktree branch onto its saved base branch. If the branch does not have
+a saved local base branch, workmux rebases onto the configured main branch.
+
+- `[name]`: Optional worktree name or branch. If omitted, workmux detects the
+  current worktree from the current directory.
+
+#### What happens
+
+1. Determines which worktree branch to rebase
+2. Reads the saved base branch recorded when the worktree was created
+3. Falls back to the configured main branch when the saved base is not a local branch
+4. Runs `git rebase <base>` inside the worktree
+5. Leaves the worktree, window, and branch in place
+
+#### Examples
+
+```bash
+workmux rebase user-auth
+workmux rebase
+```
+
+---
+
 ### `workmux remove [name]...` (alias: `rm`)
 
 Removes worktrees, tmux windows, and branches without merging (unless you keep
@@ -1326,6 +1389,23 @@ api-work    1w   -      ✓    -         ~/project__worktrees/api-work
 
 ---
 
+### `workmux status [worktree...]`
+
+Queries tracked agents in the current repository or in explicitly requested
+worktrees. Use `project:handle` to target a worktree in another project.
+
+- `--json`: Emit an observation object containing the selected multiplexer
+  context, repository and target scope, state-file counts, the reconciled agent
+  count before scope filtering, and the scoped `agents` array.
+- `--git`: Include staged, unstaged, and unmerged commit information.
+
+Automation must check the command exit status before interpreting an empty
+`agents` array. See the
+[`status` command reference](https://workmux.dev/reference/commands/status/) for
+the JSON contract and fail-closed rules.
+
+---
+
 ### `workmux config edit`
 
 Opens the global configuration file (`~/.config/workmux/config.yaml`) in your
@@ -1369,7 +1449,8 @@ worktrees at once.
 
 - `-n, --new`: Force opening in a new window even if one already exists. Creates
   a duplicate window with a suffix (e.g., `-2`, `-3`). Useful for having
-  multiple terminal views into the same worktree.
+  multiple terminal views into the same worktree. In tmux, the duplicate appears
+  immediately to the right of the window identified by `$TMUX_PANE`.
 - `-s, --session`: Open in session mode, overriding the stored mode. Persists
   the mode change for subsequent opens. Cannot be combined with `--new`. Only
   supported with tmux.
@@ -1392,7 +1473,9 @@ worktrees at once.
 
 1. Verifies that a worktree with `<name>` exists.
 2. If a tmux window exists and `--new` is not set, switches to it.
-3. Otherwise, creates a new tmux window (with suffix if duplicating).
+3. Otherwise, creates a new tmux window (with suffix if duplicating). In tmux,
+   duplicate windows appear immediately to the right of the window where the
+   command runs.
 4. (If specified) Runs file operations and `post_create` hooks.
 5. Sets up your configured tmux pane layout.
 6. Automatically switches your tmux client to the new window.
@@ -1577,6 +1660,19 @@ Useful for monitoring multiple parallel agents and quickly jumping between them.
 | `:`       | Open command palette                    |
 | `q`/`Esc` | Quit                                    |
 
+#### Mouse controls
+
+The dashboard captures mouse input while it is open. Click the **Agents** and
+**Worktrees** tabs to switch views, click a table row to select it, and
+double-click a row to jump to its agent or worktree. Right-click a row to open
+its action menu, then click an action or use `j`/`k` and `Enter`. Click a footer
+command to run it. Use the mouse wheel over a table to change the selection
+without wrapping, or over the live preview to scroll its output.
+
+In diff view, use the wheel to scroll and click a file in the sidebar to jump to
+its diff. Visible diff and patch footer commands are clickable. Mouse capture is
+released when the dashboard exits.
+
 #### Live preview
 
 The bottom half shows a live preview of the selected agent's terminal output.
@@ -1694,14 +1790,16 @@ Then press `prefix + Ctrl-s` to open the dashboard as a tmux popup.
 
 ### `workmux sidebar`
 
-Toggles a live agent status sidebar on the left side of all tmux windows. Shows
-all active agents across all sessions and projects with live status updates,
-providing an always-visible overview without taking over the full screen like
-the dashboard.
+Toggles a live agent status sidebar on the left or top edge of all tmux
+windows. By default, each sidebar pane shows active agents across all tmux
+sessions with live status updates, providing an always-visible overview without
+taking over the full screen like the dashboard. Use `workmux sidebar filter session`
+to show only agents in the current tmux session.
 
 ```bash
-workmux sidebar            # Toggle sidebar on/off (all sessions)
-workmux sidebar --session  # Toggle current session only, or opt out of global mode
+workmux sidebar                 # Toggle sidebar on/off (all sessions)
+workmux sidebar --session       # Toggle current session only, or opt out of global mode
+workmux sidebar --position top  # Override configured placement for this toggle
 ```
 
 The sidebar displays:
@@ -1710,25 +1808,37 @@ The sidebar displays:
 - Project and worktree name (e.g. `myproject/fix-bug`)
 - Elapsed time since last status change
 
-| Key     | Action             |
-| ------- | ------------------ |
-| `j`/`k` | Navigate up/down   |
-| `Enter` | Jump to agent      |
-| `g`/`G` | Jump to first/last |
-| `v`     | Toggle layout mode |
-| `q`     | Quit sidebar       |
+| Key     | Action                 |
+| ------- | ---------------------- |
+| `j`/`k` | Navigate up/down       |
+| `Enter` | Jump to agent          |
+| `g`/`G` | Jump to first/last     |
+| `v`     | Toggle layout mode     |
+| `f`     | Toggle session filter  |
+| `q`     | Open quit confirmation |
+
+With tmux mouse mode enabled (`set -g mouse on`), click an agent row or top-bar
+chip to jump to its pane, or scroll to navigate the list.
 
 When the global sidebar is active, `workmux sidebar --session` hides it in the
 current tmux session only. Run the same command again to show it in that session
 again while keeping the global sidebar active elsewhere.
 
-Configure width and layout in `.workmux.yaml`:
+Configure placement, width, and layout in `.workmux.yaml`:
 
 ```yaml
 sidebar:
-  width: 40 # absolute columns, or "15%" for percentage
-  layout: tiles # "compact" or "tiles" (default)
+  position: left # "left" (default) or "top"
+  width: 40 # left width in columns, or "15%" for percentage
+  layout: tiles # left only: "compact" or "tiles" (default)
 ```
+
+The left sidebar defaults to 10% of terminal width, clamped between 25 and 50
+columns. Widths above 80 columns use the default width so tmux pane expansion
+recovers automatically.
+
+Use `workmux sidebar --position top` or `--position left` to override the
+configured placement when enabling the sidebar.
 
 #### Example tmux binding
 
@@ -1741,6 +1851,23 @@ Then press `prefix + Ctrl-t` to toggle the sidebar.
 > **Note:** The sidebar is currently tmux-only. When enabled, a sidebar pane is
 > created in every existing window, and new windows automatically get one via a
 > tmux hook.
+
+---
+
+### `workmux reap-agents`
+
+Shows tracked agent processes whose last state update is older than a threshold.
+By default this is a dry run, though it still reconciles workmux state while
+checking live panes.
+
+```bash
+workmux reap-agents
+workmux reap-agents --hours 48
+workmux reap-agents --hours 24 --force
+```
+
+Use `--force` to interrupt matching agents and remove their workmux agent state
+after they exit.
 
 ---
 
@@ -1867,25 +1994,29 @@ at-a-glance visibility into what the agent in each window doing.
 | ------------ | --------------------------------------------------------------------------- |
 | Claude Code  | ✅ Supported                                                                |
 | OpenCode     | ✅ Supported                                                                |
-| Codex        | ✅ Supported\*                                                              |
+| Codex        | ✅ Supported                                                                |
 | Copilot CLI  | ✅ Supported\*                                                              |
 | Pi           | ✅ Supported\*                                                              |
+| Oh My Pi    | ✅ Supported                                                                |
 | Gemini CLI   | ✅ Supported                                                                |
+| Grok         | ✅ Supported                                                                |
+| Antigravity CLI (`agy`) | ✅ Supported\*                                                   |
 | Kiro         | [Tracking issue](https://github.com/kirodotdev/Kiro/issues/5440)            |
 | Mistral Vibe | [Tracking issue](https://github.com/mistralai/mistral-vibe/discussions/334) |
 
 **Notes:**
 
-- **Codex**: No 💬 waiting state
 - **Copilot CLI**: No 💬 waiting state
 - **Pi**: No 💬 waiting state
+- **Antigravity CLI (`agy`)**: No 💬 waiting state
 - **Kiro**: Hooks support is messy: requires a custom agent since the default
   can't be edited
 
 ### Setup
 
-Run `workmux setup` to automatically detect your agent CLIs, install status
-tracking hooks, and install skills:
+Run `workmux setup` to automatically detect Claude Code, Antigravity CLI,
+Copilot CLI, OpenCode, Pi, Oh My Pi, Grok, and other supported agent CLIs, install
+status tracking hooks, and install skills:
 
 ```bash
 workmux setup
@@ -1917,16 +2048,22 @@ Or manually add the hooks to `~/.claude/settings.json`. See
 [.claude-plugin/plugin.json](.claude-plugin/plugin.json) for the hook
 configuration.
 
-**Copilot CLI**: copy the hooks to your repository:
+**Copilot CLI**: with Copilot CLI 0.0.422 or later, install the personal hook:
 
 ```bash
-mkdir -p .github/hooks/workmux-status
-curl -o .github/hooks/workmux-status/hooks.json \
-  https://raw.githubusercontent.com/raine/workmux/main/.github/hooks/workmux-status/hooks.json
+mkdir -p ~/.copilot/hooks
+curl -o ~/.copilot/hooks/workmux-status.json \
+  https://raw.githubusercontent.com/raine/workmux/main/resources/copilot/hooks/workmux-status/hooks.json
 ```
 
-Note: Copilot hooks are per-repository. The waiting state is not supported due
-to limitations in the Copilot CLI hooks implementation.
+Copilot loads personal hooks in every repository. If the repository contains a
+`.github/hooks/workmux-status` installation, remove that directory to avoid
+running both copies of the hook. The waiting state is not supported due to
+limitations in the Copilot CLI hooks implementation.
+
+**Antigravity CLI (`agy`)**: `workmux setup` installs lifecycle hooks in
+`~/.gemini/config/hooks.json`. `PreInvocation` marks the pane working, and the
+terminal `Stop` event marks it done.
 
 **OpenCode**: download the workmux status plugin:
 
@@ -1939,6 +2076,16 @@ curl -o ~/.config/opencode/plugins/workmux-status.ts \
 ```
 
 Restart OpenCode for the plugin to take effect.
+
+**Oh My Pi**: copy the workmux status extension to your global OMP extensions directory:
+
+```bash
+mkdir -p ~/.omp/agent/extensions
+curl -o ~/.omp/agent/extensions/workmux-status.ts \
+  https://raw.githubusercontent.com/raine/workmux/main/resources/omp/extensions/workmux-status.ts
+```
+
+Restart omp for the extension to take effect.
 
 ### Customization
 
@@ -2244,7 +2391,6 @@ underlying mechanics helps.
 - [Rust projects](#rust-projects)
 - [Port conflicts in monorepos](#port-conflicts-in-monorepos)
 - [Symlinks and `.gitignore` trailing slashes](#symlinks-and-gitignore-trailing-slashes)
-- [Local git ignores (`.git/info/exclude`) are not shared](#local-git-ignores-gitinfoexclude-are-not-shared)
 
 ### Gitignored files require configuration
 
@@ -2426,17 +2572,6 @@ To ignore both directories and symlinks, remove the trailing slash:
 + tests/venv
 ```
 
-### Local git ignores (`.git/info/exclude`) are not shared
-
-The local git ignore file, `.git/info/exclude`, is specific to the main
-worktree's git directory and is not respected in other worktrees. Personal
-ignore patterns for your editor or temporary files may not apply in new
-worktrees, causing them to appear in `git status`.
-
-For personal ignores, use a global git ignore file. For project-specific ignores
-that are safe to share with your team, add them to the project's main
-`.gitignore` file.
-
 ## Tips
 
 ### Nerdfont icons
@@ -2492,21 +2627,60 @@ to `.gitignore`:
 .claude/settings.local.json
 ```
 
-**Skip permission prompts (yolo mode)**
+**Named agent profiles**
 
-To skip prompts entirely, define a
-[named agent](https://workmux.raine.dev/guide/agents#named-agents) that shadows
-`claude`:
+Define [named agents](https://workmux.raine.dev/guide/agents#named-agents) in
+your global config when an agent needs a wrapper command, extra arguments, or
+environment variables. Simple string aliases still work:
 
 ```yaml
 # ~/.config/workmux/config.yaml
 agents:
-  claude: 'claude --dangerously-skip-permissions'
+  cc-work: "claude"
+  cc-personal: "env CLAUDE_CONFIG_DIR=~/.claude-personal claude"
+  cc-bedrock: "env -u CLAUDE_CODE_USE_BEDROCK -u AWS_REGION AWS_PROFILE=prod claude"
+  cc-yolo: "claude --dangerously-skip-permissions"
+  cod: "codex --yolo"
 ```
 
-This makes all workmux-created worktrees use the flag automatically, without
-affecting `claude` outside of workmux. You can also use a separate name and
-reference it per-project with `agent: cc-yolo`.
+Structured profiles make the same kind of config easier to maintain because
+arguments and environment are not written as one long shell string:
+
+```yaml
+# ~/.config/workmux/config.yaml
+agents:
+  cc-personal:
+    type: claude
+    command: claude
+    env:
+      CLAUDE_CONFIG_DIR: ~/.claude-personal
+      ANTHROPIC_AUTH_TOKEN:
+        from_env: ANTHROPIC_AUTH_TOKEN
+  cod-mini:
+    type: codex
+    command: codex
+    args:
+      - exec
+      - -m
+      - gpt-5.1-codex-mini
+```
+
+To skip prompts entirely, define a named agent with the Claude skip-permissions
+flag:
+
+```yaml
+# ~/.config/workmux/config.yaml
+agents:
+  cc-yolo:
+    type: claude
+    command: claude
+    args:
+      - --dangerously-skip-permissions
+```
+
+Reference a named profile per project with `agent: cc-yolo`, pass it with
+`-a cc-yolo`, or use it directly in a pane with `<agent:cc-yolo>`. Structured
+profiles support `command`, `args`, `env`, and `type` fields.
 
 ### Delegating tasks with `/worktree`
 

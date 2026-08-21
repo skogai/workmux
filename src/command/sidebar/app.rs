@@ -13,7 +13,7 @@ use crate::agent_display::{extract_project_name, extract_worktree_name, resolve_
 use crate::cmd::Cmd;
 use crate::config::{AgentIcons, Config, SidebarPosition, SidebarWidth, StatusIcons};
 use crate::git::GitStatus;
-use crate::github::PrSummary;
+use crate::github::{CheckSummary, PrSummary};
 use ratatui::style::Color;
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -42,6 +42,59 @@ impl SidebarLayoutMode {
             Self::Tiles => "tiles",
         }
     }
+}
+
+/// Sidebar filter mode: show all agents or only those in the host tmux session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SidebarFilterMode {
+    #[default]
+    None,
+    Session,
+}
+
+impl SidebarFilterMode {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::None => Self::Session,
+            Self::Session => Self::None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Session => "session",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_lowercase().as_str() {
+            "none" | "all" => Self::None,
+            "session" | "project" => Self::Session,
+            _ => Self::None,
+        }
+    }
+}
+
+fn host_agent_index(
+    agents: &[AgentPane],
+    host_window_id: Option<&str>,
+    active_pane_ids: &std::collections::HashSet<String>,
+) -> Option<usize> {
+    host_window_id.and_then(|wid| {
+        let mut first_match = None;
+        for (i, agent) in agents.iter().enumerate() {
+            if agent.window_id != wid {
+                continue;
+            }
+            if active_pane_ids.contains(&agent.pane_id) {
+                return Some(i);
+            }
+            first_match.get_or_insert(i);
+        }
+        first_match
+    })
 }
 
 /// Whether the sidebar auto-follows its host window or the user is navigating manually.
@@ -111,12 +164,12 @@ const DEFAULT_COMPACT_TEMPLATE: &str = "{status_icon} {primary} {pane_suffix} {f
 const DEFAULT_TILE_TEMPLATES: &[&str] = &[
     "{primary} {pane_suffix} {fill} {elapsed}",
     "{secondary} {fill} {git_stats}",
-    "{pane_title}",
+    "{pane_title} {fill} {pr_checks}",
 ];
 const DEFAULT_HORIZONTAL_TEMPLATES: &[&str] = &[
     "{status_icon} {primary} {pane_suffix} {fill} {elapsed}",
     "{secondary} {fill} {git_stats}",
-    "{pane_title}",
+    "{pane_title} {fill} {pr_checks}",
 ];
 
 /// Parsed templates for one sidebar instance.
@@ -147,6 +200,14 @@ impl TemplateError {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct HostIdentity {
+    pub session_name: String,
+    pub session_id: String,
+    pub window_id: String,
+    pub pane_id: String,
+}
+
 /// Lightweight sidebar app state. No preview, git, PR, diff, or input mode.
 pub struct SidebarApp {
     pub mux: Arc<dyn Multiplexer>,
@@ -154,21 +215,24 @@ pub struct SidebarApp {
     pub has_loaded_snapshot: bool,
     pub list_state: ListState,
     pub should_quit: bool,
+    pub pending_exit: bool,
+    /// When true, quit without triggering global sidebar shutdown (last-pane auto-exit).
+    pub quit_silent: bool,
     pub quit_reason: Option<String>,
     pub palette: ThemePalette,
     pub status_icons: StatusIcons,
     pub spinner_frame: u8,
     pub stale_threshold_secs: u64,
+    /// Whether stale agents use the dimmed visual treatment.
+    pub dim_stale: bool,
     pub position: SidebarPosition,
     pub layout_mode: SidebarLayoutMode,
     /// Area where the list was last rendered (for mouse hit testing)
     pub list_area: Rect,
     /// Window prefix from config
     window_prefix: String,
-    /// The sidebar's own host session (immutable, detected once at startup via TMUX_PANE)
-    host_session: Option<String>,
-    /// Stable tmux window ID (e.g., @42) for active-window detection
-    host_window_id: Option<String>,
+    /// Stable identity of the sidebar's host pane, detected once at startup.
+    host_identity: Option<HostIdentity>,
     /// Index of the agent in the sidebar's host window (updated each snapshot)
     pub host_agent_idx: Option<usize>,
     /// Whether this sidebar's host window is the active window in the session
@@ -178,6 +242,8 @@ pub struct SidebarApp {
     pub git_statuses: HashMap<PathBuf, GitStatus>,
     /// PR summary per worktree path (received from daemon snapshots).
     pub pr_statuses: HashMap<PathBuf, PrSummary>,
+    /// GitHub check summary per worktree path (received from daemon snapshots).
+    pub check_statuses: HashMap<PathBuf, CheckSummary>,
     /// Pane IDs of agents detected as interrupted by the daemon.
     pub interrupted_pane_ids: std::collections::HashSet<String>,
     /// Pane IDs of agents manually marked as sleeping by the user.
@@ -220,6 +286,9 @@ pub struct SidebarApp {
     pending_resize_rows: Option<u16>,
     /// Deadline after which pending resize should be processed.
     pub(super) resize_deadline: Option<Instant>,
+    suppress_resize_once: bool,
+    /// Filter mode: show all agents or only those in the host tmux session.
+    pub filter_mode: SidebarFilterMode,
 }
 
 impl SidebarApp {
@@ -231,6 +300,8 @@ impl SidebarApp {
             has_loaded_snapshot: true,
             list_state: ListState::default(),
             should_quit: false,
+            pending_exit: false,
+            quit_silent: false,
             quit_reason: None,
             palette: ThemePalette::from_config(
                 &Config::default().theme,
@@ -239,17 +310,18 @@ impl SidebarApp {
             status_icons: StatusIcons::default(),
             spinner_frame: 0,
             stale_threshold_secs: 3600,
+            dim_stale: true,
             position: SidebarPosition::Left,
             layout_mode: SidebarLayoutMode::Compact,
             list_area: Rect::default(),
             window_prefix: "wm-".to_string(),
-            host_session: None,
-            host_window_id: None,
+            host_identity: None,
             host_agent_idx: None,
             host_window_active: true,
             selection_mode: SelectionMode::FollowHost,
             git_statuses: HashMap::new(),
             pr_statuses: HashMap::new(),
+            check_statuses: HashMap::new(),
             interrupted_pane_ids: std::collections::HashSet::new(),
             sleeping_pane_ids: std::collections::HashSet::new(),
             templates: ParsedTemplates {
@@ -273,6 +345,8 @@ impl SidebarApp {
             pending_resize_cols: None,
             pending_resize_rows: None,
             resize_deadline: None,
+            suppress_resize_once: false,
+            filter_mode: SidebarFilterMode::default(),
         }
     }
 
@@ -291,7 +365,7 @@ impl SidebarApp {
         let window_prefix = config.window_prefix().to_string();
         let status_icons = config.status_icons.clone();
 
-        let (host_session, host_window_id) = detect_host_window();
+        let host_identity = detect_host_identity();
 
         let (templates, template_error) = parse_templates(&config);
         let (current_compact_str, current_tile_strs, current_horizontal_strs) =
@@ -312,22 +386,25 @@ impl SidebarApp {
             has_loaded_snapshot: false,
             list_state: ListState::default(),
             should_quit: false,
+            pending_exit: false,
+            quit_silent: false,
             quit_reason: None,
             palette,
             status_icons,
             spinner_frame: 0,
             stale_threshold_secs: 60 * 60, // 60 minutes
+            dim_stale: config.sidebar.dim_stale(),
             position,
             layout_mode: SidebarLayoutMode::default(),
             list_area: Rect::default(),
             window_prefix,
-            host_session,
-            host_window_id,
+            host_identity,
             host_agent_idx: None,
             host_window_active: true,
             selection_mode: SelectionMode::FollowHost,
             git_statuses: HashMap::new(),
             pr_statuses: HashMap::new(),
+            check_statuses: HashMap::new(),
             interrupted_pane_ids: std::collections::HashSet::new(),
             sleeping_pane_ids: std::collections::HashSet::new(),
             templates,
@@ -347,6 +424,8 @@ impl SidebarApp {
             pending_resize_cols: None,
             pending_resize_rows: None,
             resize_deadline: None,
+            suppress_resize_once: false,
+            filter_mode: SidebarFilterMode::default(),
         })
     }
 
@@ -357,19 +436,11 @@ impl SidebarApp {
         // Compute host agent index from the new snapshot first so that a
         // config_version bump anchors the reload to the *current* host path,
         // not whatever was selected from the previous snapshot.
-        self.host_agent_idx = self.host_window_id.as_ref().and_then(|wid| {
-            let mut first_match = None;
-            for (i, agent) in snapshot.agents.iter().enumerate() {
-                if agent.window_id != *wid {
-                    continue;
-                }
-                if snapshot.active_pane_ids.contains(&agent.pane_id) {
-                    return Some(i);
-                }
-                first_match.get_or_insert(i);
-            }
-            first_match
-        });
+        self.host_agent_idx = host_agent_index(
+            &snapshot.agents,
+            self.host_window_id(),
+            &snapshot.active_pane_ids,
+        );
 
         if snapshot.config_version != self.last_config_version {
             self.last_config_version = snapshot.config_version;
@@ -378,21 +449,22 @@ impl SidebarApp {
 
         self.position = snapshot.position;
         self.layout_mode = snapshot.layout_mode;
+        self.filter_mode = snapshot.filter_mode;
         self.git_statuses = snapshot.git_statuses;
         self.pr_statuses = snapshot.pr_statuses;
+        self.check_statuses = snapshot.check_statuses;
         self.interrupted_pane_ids = snapshot.interrupted_pane_ids;
         self.sleeping_pane_ids = snapshot.sleeping_pane_ids;
 
         // Check if host window is active
         let was_active = self.host_window_active;
-        self.host_window_active =
-            if let (Some(session), Some(window_id)) = (&self.host_session, &self.host_window_id) {
-                snapshot
-                    .active_windows
-                    .contains(&(session.clone(), window_id.clone()))
-            } else {
-                true
-            };
+        self.host_window_active = if let Some(identity) = &self.host_identity {
+            snapshot
+                .active_windows
+                .contains(&(identity.session_name.clone(), identity.window_id.clone()))
+        } else {
+            true
+        };
 
         // Re-arm FollowHost when window becomes active
         if !was_active && self.host_window_active {
@@ -407,6 +479,19 @@ impl SidebarApp {
             .map(|a| a.pane_id.clone());
 
         self.agents = snapshot.agents;
+
+        // Apply session filter: retain only agents in the sidebar's host session.
+        if self.filter_mode == SidebarFilterMode::Session
+            && let Some(host_session) = self.host_session().map(str::to_owned)
+        {
+            self.agents.retain(|a| a.session == host_session);
+            // Recompute host_agent_idx after filtering
+            self.host_agent_idx = host_agent_index(
+                &self.agents,
+                self.host_window_id(),
+                &snapshot.active_pane_ids,
+            );
+        }
 
         // Restore selection
         if let Some(ref pane_id) = selected_pane {
@@ -480,10 +565,23 @@ impl SidebarApp {
         self.agent_icons = ResolvedAgentIcons::from_config(cfg.sidebar.agent_icons.as_ref());
         self.horizontal_item_width = cfg.sidebar.horizontal.item_width();
         self.current_width = cfg.sidebar.width.clone();
+        self.dim_stale = cfg.sidebar.dim_stale();
+    }
+
+    pub(super) fn host_identity(&self) -> Option<&HostIdentity> {
+        self.host_identity.as_ref()
     }
 
     pub fn host_window_id(&self) -> Option<&str> {
-        self.host_window_id.as_deref()
+        self.host_identity
+            .as_ref()
+            .map(|identity| identity.window_id.as_str())
+    }
+
+    pub fn host_session(&self) -> Option<&str> {
+        self.host_identity
+            .as_ref()
+            .map(|identity| identity.session_name.as_str())
     }
 
     pub fn host_window_active(&self) -> bool {
@@ -696,12 +794,47 @@ impl SidebarApp {
         super::daemon_ctrl::signal_daemon();
     }
 
+    pub fn toggle_filter_mode(&mut self) {
+        self.filter_mode = self.filter_mode.toggle();
+        // Persist to tmux so all sidebar instances pick it up immediately
+        if let Err(error) = Cmd::new("tmux")
+            .args(&[
+                "set-option",
+                "-g",
+                "@workmux_sidebar_filter",
+                self.filter_mode.as_str(),
+            ])
+            .run()
+        {
+            warn!(%error, "failed to persist sidebar filter mode to tmux");
+        }
+        // Persist to settings.json so it survives tmux restarts
+        match crate::state::StateStore::new().and_then(|store| {
+            let mut settings = store.load_settings()?;
+            settings.sidebar_filter = Some(self.filter_mode.as_str().to_string());
+            store.save_settings(&settings)
+        }) {
+            Ok(()) => {}
+            Err(error) => warn!(%error, "failed to persist sidebar filter mode to settings"),
+        }
+        // Signal daemon for immediate refresh
+        super::daemon_ctrl::signal_daemon();
+    }
+
     pub fn window_prefix(&self) -> &str {
         &self.window_prefix
     }
 
     /// Record a resize event for debounced manual pane resize processing.
     pub fn on_resize_event(&mut self, cols: u16, rows: u16) {
+        if self.suppress_resize_once {
+            self.suppress_resize_once = false;
+            self.pending_resize_cols = None;
+            self.pending_resize_rows = None;
+            self.resize_deadline = None;
+            return;
+        }
+
         match self.position {
             SidebarPosition::Left => {
                 let window_w = self.query_host_window_width();
@@ -710,7 +843,7 @@ impl SidebarApp {
                     self.pending_resize_cols = None;
                     self.pending_resize_rows = None;
                     self.resize_deadline = None;
-                    let _ = super::reflow_all_to_window_extent(Some(window_w));
+                    let _ = super::reflow_all_to_window_extent(Some(window_w), None);
                     return;
                 }
                 self.pending_resize_cols = Some(cols);
@@ -722,7 +855,7 @@ impl SidebarApp {
                     self.pending_resize_cols = None;
                     self.pending_resize_rows = None;
                     self.resize_deadline = None;
-                    let _ = super::reflow_all_to_window_extent(Some(window_h));
+                    let _ = super::reflow_all_to_window_extent(Some(window_h), None);
                     return;
                 }
                 self.pending_resize_rows = Some(rows);
@@ -772,9 +905,20 @@ impl SidebarApp {
                 let expected = super::effective_width_for(&config, window_w);
                 let delta = (actual_width as i16 - expected as i16).abs();
                 if delta > 0 {
-                    super::set_sidebar_width(actual_width);
-                    if let Some(wid) = self.host_window_id() {
-                        super::reflow_all_sidebars_except(wid);
+                    if super::width_exceeds_defensive_max(actual_width) {
+                        if let Some(wid) = self.host_window_id().map(str::to_string) {
+                            super::set_sidebar_width(expected);
+                            self.suppress_resize_once = true;
+                            let _ = super::reflow(Some(&wid));
+                        }
+                    } else if config.sidebar.width.is_none() {
+                        super::set_sidebar_width(actual_width);
+                        if let Some(wid) = self.host_window_id() {
+                            super::reflow_all_sidebars_except(wid);
+                        }
+                    } else if let Some(wid) = self.host_window_id().map(str::to_string) {
+                        self.suppress_resize_once = true;
+                        let _ = super::reflow(Some(&wid));
                     }
                 }
             }
@@ -797,9 +941,14 @@ impl SidebarApp {
                 let expected = super::effective_height_for(&config, window_h);
                 let delta = (actual_height as i16 - expected as i16).abs();
                 if delta > 0 {
-                    super::set_sidebar_height(actual_height);
-                    if let Some(wid) = self.host_window_id() {
-                        super::reflow_all_sidebars_except(wid);
+                    if config.sidebar.height.is_none() {
+                        super::set_sidebar_height(actual_height);
+                        if let Some(wid) = self.host_window_id() {
+                            super::reflow_all_sidebars_except(wid);
+                        }
+                    } else if let Some(wid) = self.host_window_id().map(str::to_string) {
+                        self.suppress_resize_once = true;
+                        let _ = super::reflow(Some(&wid));
                     }
                 }
             }
@@ -942,34 +1091,36 @@ fn parse_templates(config: &Config) -> (ParsedTemplates, Option<TemplateError>) 
     )
 }
 
+fn query_tmux_format_for_current_pane(format: &str) -> Option<String> {
+    let pane_id = std::env::var("TMUX_PANE").unwrap_or_default();
+    let mut args = vec!["display-message", "-p"];
+    if !pane_id.is_empty() {
+        args.extend_from_slice(&["-t", &pane_id]);
+    }
+    args.push(format);
+    Cmd::new("tmux")
+        .args(&args)
+        .run_and_capture_stdout()
+        .ok()
+        .map(|s| s.trim().to_string())
+}
+
+fn query_tmux_u16_for_current_pane(format: &str) -> Option<u16> {
+    query_tmux_format_for_current_pane(format).and_then(|s| s.parse().ok())
+}
+
+fn query_tmux_positive_u16_for_current_pane(format: &str) -> Option<u16> {
+    query_tmux_u16_for_current_pane(format).filter(|&extent| extent > 0)
+}
+
 /// Query the window width for the current tmux pane (standalone for use before
 /// `Self` exists).
 fn query_window_width_for_pane() -> Option<u16> {
-    let pane_id = std::env::var("TMUX_PANE").unwrap_or_default();
-    let mut args = vec!["display-message", "-p"];
-    if !pane_id.is_empty() {
-        args.extend_from_slice(&["-t", &pane_id]);
-    }
-    args.push("#{window_width}");
-    Cmd::new("tmux")
-        .args(&args)
-        .run_and_capture_stdout()
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
+    query_tmux_u16_for_current_pane("#{window_width}")
 }
 
 fn query_window_height_for_pane() -> Option<u16> {
-    let pane_id = std::env::var("TMUX_PANE").unwrap_or_default();
-    let mut args = vec!["display-message", "-p"];
-    if !pane_id.is_empty() {
-        args.extend_from_slice(&["-t", &pane_id]);
-    }
-    args.push("#{window_height}");
-    Cmd::new("tmux")
-        .args(&args)
-        .run_and_capture_stdout()
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
+    query_tmux_u16_for_current_pane("#{window_height}")
 }
 
 /// Query the actual pane width from tmux. Used to verify the sidebar pane
@@ -984,18 +1135,7 @@ fn query_pane_height_for_pane() -> Option<u16> {
 }
 
 fn query_pane_extent_for_pane(format: &str) -> Option<u16> {
-    let pane_id = std::env::var("TMUX_PANE").unwrap_or_default();
-    let mut args = vec!["display-message", "-p"];
-    if !pane_id.is_empty() {
-        args.extend_from_slice(&["-t", &pane_id]);
-    }
-    args.push(format);
-    Cmd::new("tmux")
-        .args(&args)
-        .run_and_capture_stdout()
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .filter(|&extent| extent > 0)
+    query_tmux_positive_u16_for_current_pane(format)
 }
 
 /// Parse new template strings, mutating `templates` and the cached strings.
@@ -1051,10 +1191,78 @@ fn try_reparse_templates(
     first_error
 }
 
+/// Detect the sidebar's stable host identity from its tmux pane.
+fn detect_host_identity() -> Option<HostIdentity> {
+    let pane_id = std::env::var("TMUX_PANE")
+        .ok()
+        .filter(|pane_id| !pane_id.is_empty())?;
+    let output = Cmd::new("tmux")
+        .args(&[
+            "display-message",
+            "-p",
+            "-t",
+            &pane_id,
+            "#{session_name}\t#{session_id}\t#{window_id}\t#{pane_id}",
+        ])
+        .run_and_capture_stdout()
+        .ok()?;
+
+    let identity = parse_host_identity(&output)?;
+    (identity.pane_id == pane_id).then_some(identity)
+}
+
+fn parse_host_identity(output: &str) -> Option<HostIdentity> {
+    let mut parts = output.trim().split('\t');
+    let identity = HostIdentity {
+        session_name: parts.next()?.to_string(),
+        session_id: parts.next()?.to_string(),
+        window_id: parts.next()?.to_string(),
+        pane_id: parts.next()?.to_string(),
+    };
+    if parts.next().is_some()
+        || identity.session_name.is_empty()
+        || identity.session_id.is_empty()
+        || identity.window_id.is_empty()
+        || identity.pane_id.is_empty()
+    {
+        return None;
+    }
+
+    Some(identity)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::{AgentIconConfig, AgentIconDetails};
+
+    #[test]
+    fn parses_complete_host_identity() {
+        let identity = parse_host_identity("main\t$1\t@42\t%94").unwrap();
+
+        assert_eq!(identity.session_name, "main");
+        assert_eq!(identity.session_id, "$1");
+        assert_eq!(identity.window_id, "@42");
+        assert_eq!(identity.pane_id, "%94");
+    }
+
+    #[test]
+    fn rejects_incomplete_host_identity() {
+        assert!(parse_host_identity("main\t$1\t@42").is_none());
+        assert!(parse_host_identity("main\t\t@42\t%94").is_none());
+    }
+
+    #[test]
+    fn default_multiline_templates_show_checks() {
+        assert_eq!(
+            DEFAULT_TILE_TEMPLATES.last(),
+            Some(&"{pane_title} {fill} {pr_checks}")
+        );
+        assert_eq!(
+            DEFAULT_HORIZONTAL_TEMPLATES.last(),
+            Some(&"{pane_title} {fill} {pr_checks}")
+        );
+    }
 
     #[test]
     fn resolved_icons_legacy_string() {
@@ -1173,8 +1381,8 @@ mod tests {
             &mut tiles,
             &mut top,
             bad_compact,
-            &[original_str.clone()],
-            &[original_str.clone()],
+            std::slice::from_ref(&original_str),
+            std::slice::from_ref(&original_str),
         );
 
         assert_eq!(
@@ -1292,25 +1500,92 @@ mod tests {
     }
 }
 
-/// Detect this sidebar's host window using TMUX_PANE (stable, one-time).
-/// Returns (session, window_id).
-fn detect_host_window() -> (Option<String>, Option<String>) {
-    let pane_id = std::env::var("TMUX_PANE").ok().unwrap_or_default();
-    let mut args = vec!["display-message", "-p"];
-    if !pane_id.is_empty() {
-        args.extend_from_slice(&["-t", &pane_id]);
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    #[test]
+    fn host_agent_index_prefers_active_pane() {
+        let agents = vec![
+            AgentPane {
+                session: "s".to_string(),
+                window_name: "w".to_string(),
+                pane_id: "%1".to_string(),
+                window_id: "@1".to_string(),
+                window_index: None,
+                path: PathBuf::from("/tmp/a"),
+                pane_title: None,
+                status: None,
+                status_ts: None,
+                updated_ts: None,
+                window_cmd: None,
+                agent_command: None,
+                agent_kind: None,
+            },
+            AgentPane {
+                session: "s".to_string(),
+                window_name: "w".to_string(),
+                pane_id: "%2".to_string(),
+                window_id: "@1".to_string(),
+                window_index: None,
+                path: PathBuf::from("/tmp/b"),
+                pane_title: None,
+                status: None,
+                status_ts: None,
+                updated_ts: None,
+                window_cmd: None,
+                agent_command: None,
+                agent_kind: None,
+            },
+        ];
+        let active_panes = std::collections::HashSet::from(["%2".to_string()]);
+
+        assert_eq!(
+            host_agent_index(&agents, Some("@1"), &active_panes),
+            Some(1)
+        );
     }
-    args.push("#{session_name}\t#{window_id}");
-    let output = Cmd::new("tmux")
-        .args(&args)
-        .run_and_capture_stdout()
-        .ok()
-        .unwrap_or_default();
-    let trimmed = output.trim();
-    let mut parts = trimmed
-        .split('\t')
-        .map(|s| (!s.is_empty()).then(|| s.to_string()));
-    let session = parts.next().flatten();
-    let window_id = parts.next().flatten();
-    (session, window_id)
+
+    #[test]
+    fn filter_mode_toggle() {
+        assert_eq!(SidebarFilterMode::None.toggle(), SidebarFilterMode::Session);
+        assert_eq!(SidebarFilterMode::Session.toggle(), SidebarFilterMode::None);
+    }
+
+    #[test]
+    fn filter_mode_roundtrip_strings() {
+        for mode in [SidebarFilterMode::None, SidebarFilterMode::Session] {
+            assert_eq!(SidebarFilterMode::from_str(mode.as_str()), mode);
+        }
+    }
+
+    #[test]
+    fn invalid_filter_mode_maps_to_all() {
+        assert_eq!(SidebarFilterMode::from_str(""), SidebarFilterMode::None);
+        assert_eq!(
+            SidebarFilterMode::from_str("unknown"),
+            SidebarFilterMode::None
+        );
+    }
+
+    #[test]
+    fn filter_mode_from_str_case_insensitive() {
+        assert_eq!(
+            SidebarFilterMode::from_str("Session"),
+            SidebarFilterMode::Session
+        );
+        assert_eq!(
+            SidebarFilterMode::from_str("SESSION"),
+            SidebarFilterMode::Session
+        );
+        assert_eq!(
+            SidebarFilterMode::from_str("project"),
+            SidebarFilterMode::Session
+        );
+    }
+
+    #[test]
+    fn filter_mode_default_shows_all_sessions() {
+        assert_eq!(SidebarFilterMode::default(), SidebarFilterMode::None);
+    }
 }

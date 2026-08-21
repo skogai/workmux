@@ -18,15 +18,16 @@ pub mod types;
 // Public API re-exports
 pub use agent_resolve::{
     find_worktree_root, match_agents_to_worktree, resolve_worktree_agent, resolve_worktree_agents,
+    resolve_worktree_agents_from_snapshot,
 };
 pub use create::{create, create_with_changes};
 pub use list::{list, list_in};
 pub use merge::merge;
 pub use open::open;
-pub use remove::{fallback_worktree_path, remove};
+pub use remove::{fallback_worktree_path, remove, remove_quiet};
 pub use rename::rename;
 pub use setup::write_prompt_file;
 
 // Re-export commonly used types for convenience
-pub use context::WorkflowContext;
+pub use context::{WorkflowContext, resolve_configured_base_branch};
 pub use types::{CreateArgs, SetupOptions};

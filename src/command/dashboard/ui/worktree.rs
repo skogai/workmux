@@ -3,16 +3,18 @@
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
-    style::{Modifier, Style},
+    style::Style,
     text::{Line, Span, Text},
     widgets::{Block, Cell, Paragraph, Row, Table},
 };
 
 use super::super::agent;
-use super::super::ansi;
 use super::super::app::App;
-use super::super::spinner::SPINNER_FRAMES;
-use super::format::{format_git_status, format_pr_status, truncate};
+use super::format;
+use super::format::{
+    AgentStatusFormat, ResourceHeaderCell, format_agent_status_summary, format_git_status,
+    format_pr_status, truncate,
+};
 
 /// Render the worktree table in the given area.
 pub fn render_worktree_table(f: &mut Frame, app: &mut App, area: Rect) {
@@ -24,57 +26,37 @@ pub fn render_worktree_table(f: &mut Frame, app: &mut App, area: Rect) {
 
     let show_check_counts = app.config.dashboard.show_check_counts();
 
-    // Only show PR column when at least one worktree has a PR
-    let show_pr_column = app.worktrees.iter().any(|w| w.pr_info.is_some());
+    // Show the GitHub column when at least one worktree has a PR or checks.
+    let show_pr_column = app.worktrees.iter().any(|worktree| {
+        worktree.pr_info.is_some() || app.get_checks_for_worktree(worktree).is_some()
+    });
 
-    // Check if git data is being refreshed
-    let is_git_fetching = app
-        .is_git_fetching
-        .load(std::sync::atomic::Ordering::Relaxed);
-
-    // Build Git header with spinner when fetching
-    let git_header = if is_git_fetching {
-        let spinner = SPINNER_FRAMES[app.spinner_frame as usize % SPINNER_FRAMES.len()];
-        Line::from(vec![
-            Span::styled("Git ", Style::default().fg(app.palette.header).bold()),
-            Span::styled(spinner.to_string(), Style::default().fg(app.palette.dimmed)),
-        ])
-    } else {
-        Line::from(Span::styled(
-            "Git",
-            Style::default().fg(app.palette.header).bold(),
-        ))
-    };
-
-    let header_style = Style::default().fg(app.palette.header).bold();
     let mut header_cells = vec![
-        Cell::from("#").style(header_style),
-        Cell::from("Project").style(header_style),
-        Cell::from("Worktree").style(header_style),
-        Cell::from(git_header),
+        ResourceHeaderCell::Plain("#"),
+        ResourceHeaderCell::Plain("Project"),
+        ResourceHeaderCell::Plain("Worktree"),
+        ResourceHeaderCell::Git,
     ];
     if show_pr_column {
-        let is_pr_fetching = app.is_pr_fetching();
-        let pr_header = if is_pr_fetching {
-            let spinner = SPINNER_FRAMES[app.spinner_frame as usize % SPINNER_FRAMES.len()];
-            Line::from(vec![
-                Span::styled("PR ", Style::default().fg(app.palette.header).bold()),
-                Span::styled(spinner.to_string(), Style::default().fg(app.palette.dimmed)),
-            ])
-        } else {
-            Line::from(Span::styled(
-                "PR",
-                Style::default().fg(app.palette.header).bold(),
-            ))
-        };
-        header_cells.push(Cell::from(pr_header));
+        header_cells.push(ResourceHeaderCell::Pr);
     }
     header_cells.extend([
-        Cell::from("Mux").style(header_style),
-        Cell::from("Age").style(header_style),
+        ResourceHeaderCell::Plain("Mux"),
+        ResourceHeaderCell::Plain("Age"),
+        ResourceHeaderCell::Plain("Agent"),
     ]);
-    header_cells.push(Cell::from("Agent").style(header_style));
-    let header = Row::new(header_cells).height(1);
+
+    let header = format::resource_table_header(
+        format::ResourceHeaderState {
+            palette: &app.palette,
+            spinner_frame: app.spinner_frame,
+            git_fetching: app
+                .is_git_fetching
+                .load(std::sync::atomic::Ordering::Relaxed),
+            pr_fetching: app.is_pr_fetching(),
+        },
+        &header_cells,
+    );
 
     // Pre-compute row data
     let row_data: Vec<_> = app
@@ -109,6 +91,7 @@ pub fn render_worktree_table(f: &mut Frame, app: &mut App, area: Rect) {
             let pr_spans = if show_pr_column {
                 Some(format_pr_status(
                     wt.pr_info.as_ref(),
+                    app.get_checks_for_worktree(wt),
                     show_check_counts,
                     app.spinner_frame,
                     &app.palette,
@@ -118,51 +101,13 @@ pub fn render_worktree_table(f: &mut Frame, app: &mut App, area: Rect) {
             };
 
             // Agent status summary
-            let agent_spans = if let Some(ref summary) = wt.agent_status {
-                use crate::multiplexer::AgentStatus;
-                let mut parts: Vec<(String, Style)> = Vec::new();
-                let working = summary
-                    .statuses
-                    .iter()
-                    .filter(|s| **s == AgentStatus::Working)
-                    .count();
-                let waiting = summary
-                    .statuses
-                    .iter()
-                    .filter(|s| **s == AgentStatus::Waiting)
-                    .count();
-                let done = summary
-                    .statuses
-                    .iter()
-                    .filter(|s| **s == AgentStatus::Done)
-                    .count();
-
-                if working > 0 {
-                    let icon = app.config.status_icons.working();
-                    let spinner = SPINNER_FRAMES[app.spinner_frame as usize % SPINNER_FRAMES.len()];
-                    let base_style = Style::default().fg(app.palette.info);
-                    parts.extend(ansi::parse_tmux_styles(icon, base_style));
-                    parts.push((format!(" {} ", spinner), base_style));
-                }
-                if waiting > 0 {
-                    let icon = app.config.status_icons.waiting();
-                    let base_style = Style::default().fg(app.palette.accent);
-                    parts.extend(ansi::parse_tmux_styles(icon, base_style));
-                    parts.push((" ".to_string(), base_style));
-                }
-                if done > 0 {
-                    let icon = app.config.status_icons.done();
-                    let base_style = Style::default().fg(app.palette.success);
-                    parts.extend(ansi::parse_tmux_styles(icon, base_style));
-                    parts.push((" ".to_string(), base_style));
-                }
-                if parts.is_empty() {
-                    parts.push(("-".to_string(), Style::default().fg(app.palette.dimmed)));
-                }
-                parts
-            } else {
-                vec![("-".to_string(), Style::default().fg(app.palette.dimmed))]
-            };
+            let agent_spans = format_agent_status_summary(
+                wt.agent_status.as_ref(),
+                &app.config.status_icons,
+                app.spinner_frame,
+                &app.palette,
+                AgentStatusFormat::TableCell,
+            );
 
             let is_current = app.current_worktree.as_ref().is_some_and(|cwd| {
                 if let (Ok(cwd_canonical), Ok(wt_canonical)) =
@@ -198,21 +143,11 @@ pub fn render_worktree_table(f: &mut Frame, app: &mut App, area: Rect) {
         .collect();
 
     // Calculate dynamic column widths
-    let max_project_width = row_data
-        .iter()
-        .map(|(_, p, _, _, _, _, _, _, _, _)| p.len())
-        .max()
-        .unwrap_or(5)
-        .clamp(5, 20)
-        + 2;
+    let project_names: Vec<String> = row_data.iter().map(|r| r.1.clone()).collect();
+    let max_project_width = format::calc_column_width(&project_names, 5, 20, 2);
 
-    let max_worktree_width = row_data
-        .iter()
-        .map(|(_, _, w, _, _, _, _, _, _, _)| w.len())
-        .max()
-        .unwrap_or(8)
-        .clamp(8, 25)
-        + 1;
+    let worktree_names: Vec<String> = row_data.iter().map(|r| r.2.clone()).collect();
+    let max_worktree_width = format::calc_column_width(&worktree_names, 8, 25, 1);
 
     let max_git_width = row_data
         .iter()
@@ -259,20 +194,8 @@ pub fn render_worktree_table(f: &mut Frame, app: &mut App, area: Rect) {
                 has_mux_window,
                 age,
             )| {
-                let worktree_style = if is_current {
-                    Style::default().fg(app.palette.current_worktree_fg)
-                } else if is_main {
-                    Style::default().fg(app.palette.dimmed)
-                } else {
-                    Style::default()
-                };
-
-                let git_line = Line::from(
-                    git_spans
-                        .into_iter()
-                        .map(|(text, style)| Span::styled(text, style))
-                        .collect::<Vec<_>>(),
-                );
+                let worktree_style = format::make_row_style(is_current, is_main, &app.palette);
+                let git_line = format::spans_to_line(git_spans);
 
                 let mux_cell = if has_mux_window {
                     Cell::from("\u{25cf}").style(Style::default().fg(app.palette.success))
@@ -280,12 +203,7 @@ pub fn render_worktree_table(f: &mut Frame, app: &mut App, area: Rect) {
                     Cell::from("-").style(Style::default().fg(app.palette.dimmed))
                 };
 
-                let agent_line = Line::from(
-                    agent_spans
-                        .into_iter()
-                        .map(|(text, style)| Span::styled(text, style))
-                        .collect::<Vec<_>>(),
-                );
+                let agent_line = format::spans_to_line(agent_spans);
 
                 let age_cell = Cell::from(age.unwrap_or_default())
                     .style(Style::default().fg(app.palette.dimmed));
@@ -298,12 +216,7 @@ pub fn render_worktree_table(f: &mut Frame, app: &mut App, area: Rect) {
                 ];
 
                 if let Some(pr_spans) = pr_spans {
-                    let pr_line = Line::from(
-                        pr_spans
-                            .into_iter()
-                            .map(|(text, style)| Span::styled(text, style))
-                            .collect::<Vec<_>>(),
-                    );
+                    let pr_line = format::spans_to_line(pr_spans);
                     cells.push(Cell::from(pr_line));
                 }
 
@@ -321,10 +234,10 @@ pub fn render_worktree_table(f: &mut Frame, app: &mut App, area: Rect) {
         .collect();
 
     let mut constraints = vec![
-        Constraint::Length(2),                         // #
-        Constraint::Length(max_project_width as u16),  // Project
-        Constraint::Length(max_worktree_width as u16), // Worktree (+ branch when different)
-        Constraint::Length(max_git_width as u16),      // Git
+        Constraint::Length(2),                    // #
+        Constraint::Length(max_project_width),    // Project
+        Constraint::Length(max_worktree_width),   // Worktree (+ branch when different)
+        Constraint::Length(max_git_width as u16), // Git
     ];
     if show_pr_column {
         constraints.push(Constraint::Length(max_pr_width as u16));
@@ -335,11 +248,15 @@ pub fn render_worktree_table(f: &mut Frame, app: &mut App, area: Rect) {
     ]);
     constraints.push(Constraint::Fill(1)); // Agent
 
+    let highlight_symbol = Text::from(Line::from(Span::styled(
+        "▌ ",
+        Style::default().fg(app.palette.info),
+    )));
     let table = Table::new(rows, constraints)
         .header(header)
         .block(Block::default())
         .row_highlight_style(Style::default().bg(app.palette.highlight_row_bg))
-        .highlight_symbol("> ");
+        .highlight_symbol(highlight_symbol);
 
     f.render_stateful_widget(table, area, &mut app.worktree_table_state);
 }
@@ -369,10 +286,6 @@ fn render_info_panel(
     area: Rect,
     worktree: Option<&crate::workflow::types::WorktreeInfo>,
 ) {
-    let title_style = Style::default()
-        .fg(app.palette.header)
-        .add_modifier(Modifier::BOLD);
-    let border_style = Style::default().fg(app.palette.border);
     let label_style = Style::default().fg(app.palette.dimmed);
     let text_style = Style::default().fg(app.palette.text);
 
@@ -382,10 +295,7 @@ fn render_info_panel(
         " Info ".to_string()
     };
 
-    let block = Block::bordered()
-        .title(title)
-        .title_style(title_style)
-        .border_style(border_style);
+    let block = format::panel_block(title, &app.palette);
 
     let Some(wt) = worktree else {
         let paragraph = Paragraph::new(Text::raw("(no worktree selected)")).block(block);
@@ -562,53 +472,16 @@ fn render_info_panel(
     }
 
     // Agent status
-    if let Some(ref summary) = wt.agent_status {
-        use crate::multiplexer::AgentStatus;
-        let working = summary
-            .statuses
-            .iter()
-            .filter(|s| **s == AgentStatus::Working)
-            .count();
-        let waiting = summary
-            .statuses
-            .iter()
-            .filter(|s| **s == AgentStatus::Waiting)
-            .count();
-        let done = summary
-            .statuses
-            .iter()
-            .filter(|s| **s == AgentStatus::Done)
-            .count();
-
+    if wt.agent_status.is_some() {
         let mut agent_spans = vec![Span::styled("Agent   ", label_style)];
-        if working > 0 {
-            let icon = app.config.status_icons.working();
-            let spinner = SPINNER_FRAMES[app.spinner_frame as usize % SPINNER_FRAMES.len()];
-            let base_style = Style::default().fg(app.palette.info);
-            for (text, style) in ansi::parse_tmux_styles(icon, base_style) {
-                agent_spans.push(Span::styled(text, style));
-            }
-            agent_spans.push(Span::styled(format!(" {}", spinner), base_style));
-        }
-        if waiting > 0 {
-            if working > 0 {
-                agent_spans.push(Span::styled(" ", text_style));
-            }
-            let icon = app.config.status_icons.waiting();
-            let base_style = Style::default().fg(app.palette.accent);
-            for (text, style) in ansi::parse_tmux_styles(icon, base_style) {
-                agent_spans.push(Span::styled(text, style));
-            }
-        }
-        if done > 0 {
-            if working > 0 || waiting > 0 {
-                agent_spans.push(Span::styled(" ", text_style));
-            }
-            let icon = app.config.status_icons.done();
-            let base_style = Style::default().fg(app.palette.success);
-            for (text, style) in ansi::parse_tmux_styles(icon, base_style) {
-                agent_spans.push(Span::styled(text, style));
-            }
+        for (text, style) in format_agent_status_summary(
+            wt.agent_status.as_ref(),
+            &app.config.status_icons,
+            app.spinner_frame,
+            &app.palette,
+            AgentStatusFormat::DetailLine,
+        ) {
+            agent_spans.push(Span::styled(text, style));
         }
         lines.push(Line::from(agent_spans));
     }
@@ -635,15 +508,7 @@ fn render_git_log(
     area: Rect,
     worktree: Option<&crate::workflow::types::WorktreeInfo>,
 ) {
-    let title_style = Style::default()
-        .fg(app.palette.header)
-        .add_modifier(Modifier::BOLD);
-    let border_style = Style::default().fg(app.palette.border);
-
-    let block = Block::bordered()
-        .title(" Git Log ")
-        .title_style(title_style)
-        .border_style(border_style);
+    let block = format::panel_block(" Git Log ", &app.palette);
 
     let text = match (&app.worktree_preview, worktree) {
         (Some(log), Some(_)) if !log.trim().is_empty() => {

@@ -1,17 +1,21 @@
 use anyhow::{Context, Result, anyhow};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::process::Command;
 
 use crate::cmd::Cmd;
 
 /// Check if a path is ignored by git (via .gitignore, global gitignore, etc.)
 pub fn is_path_ignored(repo_path: &Path, file_path: &str) -> bool {
-    std::process::Command::new("git")
-        .args(["check-ignore", "-q", file_path])
-        .current_dir(repo_path)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
+    super::unattended_git(Some(repo_path))
+        .and_then(|mut command| {
+            command
+                .args(["check-ignore", "-q", file_path])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            command.status().map_err(anyhow::Error::from)
+        })
+        .map(|status| status.success())
         .unwrap_or(false)
 }
 
@@ -28,6 +32,47 @@ pub fn is_git_repo_in(workdir: Option<&Path>) -> Result<bool> {
         None => cmd,
     };
     cmd.run_as_check()
+}
+
+pub fn get_repo_root_if_present() -> Result<Option<PathBuf>> {
+    get_repo_root_if_present_in(None)
+}
+
+pub fn get_repo_root_if_present_in(workdir: Option<&Path>) -> Result<Option<PathBuf>> {
+    let cwd = match workdir {
+        Some(path) => path.to_path_buf(),
+        None => std::env::current_dir().context("Failed to resolve current directory")?,
+    };
+    let output = super::unattended_git(Some(&cwd))?
+        .args(["rev-parse", "--git-dir"])
+        .output()
+        .context("Failed to execute git rev-parse")?;
+
+    if output.status.success() {
+        let git_dir = PathBuf::from(String::from_utf8(output.stdout)?.trim());
+        return Ok(Some(if git_dir.is_absolute() {
+            git_dir
+        } else {
+            cwd.join(git_dir)
+        }));
+    }
+
+    let mut current = Some(cwd.as_path());
+    while let Some(path) = current {
+        match std::fs::symlink_metadata(path.join(".git")) {
+            Ok(_) => {
+                return Err(anyhow!(
+                    "Git metadata exists but repository resolution failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("Failed to inspect Git metadata"),
+        }
+        current = path.parent();
+    }
+
+    Ok(None)
 }
 
 /// Check if the repository has any commits (HEAD is valid)
@@ -65,7 +110,8 @@ pub fn get_repo_root_in(workdir: Option<&Path>) -> Result<PathBuf> {
 /// Get the root directory of the git repository containing the given path.
 /// Uses `git -C <dir>` to run git from the target directory.
 pub fn get_repo_root_for(dir: &Path) -> Result<PathBuf> {
-    let output = std::process::Command::new("git")
+    let mut command = super::unattended_git(Some(dir))?;
+    let output = command
         .args(["-C", &dir.to_string_lossy(), "rev-parse", "--show-toplevel"])
         .output()
         .context("Failed to run git rev-parse")?;
@@ -121,4 +167,41 @@ pub fn get_git_common_dir_in(workdir: Option<&Path>) -> Result<PathBuf> {
     };
 
     Ok(abs_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repository_probe_confirms_non_repository() {
+        let dir = tempfile::tempdir().unwrap();
+
+        assert_eq!(get_repo_root_if_present_in(Some(dir.path())).unwrap(), None);
+    }
+
+    #[test]
+    fn repository_probe_accepts_bare_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = Command::new("git")
+            .args(["init", "--bare", "-q"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        assert!(
+            get_repo_root_if_present_in(Some(dir.path()))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn repository_probe_rejects_broken_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".git"), "gitdir: /missing").unwrap();
+
+        assert!(get_repo_root_if_present_in(Some(dir.path())).is_err());
+    }
 }

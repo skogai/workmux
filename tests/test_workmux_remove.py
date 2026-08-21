@@ -16,6 +16,14 @@ from .conftest import (
     run_workmux_remove,
     write_workmux_config,
 )
+from .support.worktrees import (
+    add_worktrees,
+    assert_branches_deleted,
+    assert_branches_present,
+    assert_windows_closed,
+    assert_worktrees_exist,
+    assert_worktrees_removed,
+)
 
 
 def test_remove_clean_branch_succeeds_without_prompt(
@@ -38,6 +46,41 @@ def test_remove_clean_branch_succeeds_without_prompt(
     assert window_name not in env.list_windows()
     branch_list_result = env.run_command(["git", "branch", "--list", branch_name])
     assert branch_name not in branch_list_result.stdout
+
+
+@pytest.mark.tmux_only
+def test_remove_adopts_window_recreated_by_tmux_restore(
+    mux_server: TmuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    env = mux_server
+    branch_name = "restored-remove"
+    window_name = get_window_name(branch_name)
+
+    write_workmux_config(mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, branch_name)
+    worktree_path = get_worktree_path(mux_repo_path, branch_name)
+    env.kill_window(window_name)
+    restored_id = env.tmux(
+        [
+            "new-window",
+            "-d",
+            "-n",
+            window_name,
+            "-c",
+            str(worktree_path),
+            "-P",
+            "-F",
+            "#{window_id}",
+        ]
+    ).stdout.strip()
+
+    run_workmux_remove(env, workmux_exe_path, mux_repo_path, branch_name, force=True)
+
+    window_ids = env.tmux(
+        ["list-windows", "-a", "-F", "#{window_id}"], check=False
+    ).stdout.splitlines()
+    assert restored_id not in window_ids
+    assert not worktree_path.exists()
 
 
 @pytest.mark.tmux_only
@@ -274,6 +317,30 @@ def test_remove_missing_admin_dir_rejects_plain_directory(
     )
 
     assert plain_dir.exists(), "Plain directory should not be removed"
+
+
+@pytest.mark.tmux_only
+def test_remove_external_command_ignores_active_client_window(
+    mux_server: TmuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    env = mux_server
+    branch_name = "external-active-target"
+    window_name = get_window_name(branch_name)
+    write_workmux_config(mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, branch_name)
+
+    worktree_path = get_worktree_path(mux_repo_path, branch_name)
+    env.select_window(window_name)
+
+    run_workmux_remove(
+        env,
+        workmux_exe_path,
+        mux_repo_path,
+        branch_name,
+        force=True,
+    )
+    assert not worktree_path.exists(), "Worktree should be removed"
+    assert window_name not in env.list_windows(), "Window should be closed"
 
 
 def test_remove_from_within_worktree_window_without_branch_arg(
@@ -592,29 +659,14 @@ def test_remove_all_flag(
     env = mux_server
     write_workmux_config(mux_repo_path)
 
-    # Create multiple worktrees
-    branch1 = "feature-one"
-    branch2 = "feature-two"
-    branch3 = "feature-three"
+    worktrees = add_worktrees(
+        env,
+        workmux_exe_path,
+        mux_repo_path,
+        ["feature-one", "feature-two", "feature-three"],
+    )
+    assert_worktrees_exist(worktrees)
 
-    window1 = get_window_name(branch1)
-    window2 = get_window_name(branch2)
-    window3 = get_window_name(branch3)
-
-    run_workmux_add(env, workmux_exe_path, mux_repo_path, branch1)
-    run_workmux_add(env, workmux_exe_path, mux_repo_path, branch2)
-    run_workmux_add(env, workmux_exe_path, mux_repo_path, branch3)
-
-    worktree1 = get_worktree_path(mux_repo_path, branch1)
-    worktree2 = get_worktree_path(mux_repo_path, branch2)
-    worktree3 = get_worktree_path(mux_repo_path, branch3)
-
-    # Verify all worktrees exist
-    assert worktree1.exists(), "Worktree 1 should exist"
-    assert worktree2.exists(), "Worktree 2 should exist"
-    assert worktree3.exists(), "Worktree 3 should exist"
-
-    # Run remove --all with confirmation
     run_workmux_remove(
         env,
         workmux_exe_path,
@@ -623,21 +675,9 @@ def test_remove_all_flag(
         user_input="y",
     )
 
-    # Verify all worktrees were removed
-    assert not worktree1.exists(), "Worktree 1 should be removed"
-    assert not worktree2.exists(), "Worktree 2 should be removed"
-    assert not worktree3.exists(), "Worktree 3 should be removed"
-
-    # Verify windows are closed
-    windows = env.list_windows()
-    assert window1 not in windows, "Window 1 should be closed"
-    assert window2 not in windows, "Window 2 should be closed"
-    assert window3 not in windows, "Window 3 should be closed"
-
-    # Verify branches are deleted
-    for branch in [branch1, branch2, branch3]:
-        result = env.run_command(["git", "branch", "--list", branch], cwd=mux_repo_path)
-        assert branch not in result.stdout, f"Branch {branch} should be deleted"
+    assert_worktrees_removed(worktrees)
+    assert_windows_closed(env, worktrees)
+    assert_branches_deleted(env, mux_repo_path, [wt.branch for wt in worktrees])
 
 
 def test_remove_all_with_force(
@@ -726,16 +766,11 @@ def test_remove_all_with_keep_branch(
     branch1 = "keep-all-one"
     branch2 = "keep-all-two"
 
-    run_workmux_add(env, workmux_exe_path, mux_repo_path, branch1)
-    run_workmux_add(env, workmux_exe_path, mux_repo_path, branch2)
+    worktrees = add_worktrees(env, workmux_exe_path, mux_repo_path, [branch1, branch2])
 
-    # Add unmerged commits (should not block removal when using --keep-branch)
-    worktree1 = get_worktree_path(mux_repo_path, branch1)
-    worktree2 = get_worktree_path(mux_repo_path, branch2)
-    create_commit(env, worktree1, "feat: work one")
-    create_commit(env, worktree2, "feat: work two")
+    create_commit(env, worktrees[0].path, "feat: work one")
+    create_commit(env, worktrees[1].path, "feat: work two")
 
-    # Run remove --all --keep-branch with confirmation
     run_workmux_remove(
         env,
         workmux_exe_path,
@@ -745,14 +780,8 @@ def test_remove_all_with_keep_branch(
         user_input="y",
     )
 
-    # Verify worktrees were removed
-    assert not worktree1.exists(), "Worktree 1 should be removed"
-    assert not worktree2.exists(), "Worktree 2 should be removed"
-
-    # Verify branches still exist
-    for branch in [branch1, branch2]:
-        result = env.run_command(["git", "branch", "--list", branch], cwd=mux_repo_path)
-        assert branch in result.stdout, f"Branch {branch} should still exist"
+    assert_worktrees_removed(worktrees)
+    assert_branches_present(env, mux_repo_path, [wt.branch for wt in worktrees])
 
 
 def test_remove_multiple_branches(
@@ -766,24 +795,15 @@ def test_remove_multiple_branches(
     branch2 = "multi-rm-two"
     branch3 = "multi-rm-three"
 
-    window1 = get_window_name(branch1)
-    window2 = get_window_name(branch2)
-    window3 = get_window_name(branch3)
+    worktrees = add_worktrees(
+        env,
+        workmux_exe_path,
+        mux_repo_path,
+        [branch1, branch2, branch3],
+    )
+    removed, kept = worktrees[:2], worktrees[2]
+    assert_worktrees_exist(worktrees)
 
-    run_workmux_add(env, workmux_exe_path, mux_repo_path, branch1)
-    run_workmux_add(env, workmux_exe_path, mux_repo_path, branch2)
-    run_workmux_add(env, workmux_exe_path, mux_repo_path, branch3)
-
-    worktree1 = get_worktree_path(mux_repo_path, branch1)
-    worktree2 = get_worktree_path(mux_repo_path, branch2)
-    worktree3 = get_worktree_path(mux_repo_path, branch3)
-
-    # Verify all worktrees exist
-    assert worktree1.exists(), "Worktree 1 should exist"
-    assert worktree2.exists(), "Worktree 2 should exist"
-    assert worktree3.exists(), "Worktree 3 should exist"
-
-    # Remove two of the three worktrees by specifying multiple names
     run_workmux_remove(
         env,
         workmux_exe_path,
@@ -792,25 +812,15 @@ def test_remove_multiple_branches(
         force=True,
     )
 
-    # Verify first two worktrees were removed
-    assert not worktree1.exists(), "Worktree 1 should be removed"
-    assert not worktree2.exists(), "Worktree 2 should be removed"
+    assert_worktrees_removed(removed)
+    assert kept.path.exists(), "Worktree 3 should still exist"
 
-    # Verify third worktree still exists
-    assert worktree3.exists(), "Worktree 3 should still exist"
-
-    # Verify windows are closed for removed worktrees
     windows = env.list_windows()
-    assert window1 not in windows, "Window 1 should be closed"
-    assert window2 not in windows, "Window 2 should be closed"
-    assert window3 in windows, "Window 3 should still exist"
+    assert removed[0].window not in windows, "Window 1 should be closed"
+    assert removed[1].window not in windows, "Window 2 should be closed"
+    assert kept.window in windows, "Window 3 should still exist"
 
-    # Verify branches are deleted for removed worktrees
-    for branch in [branch1, branch2]:
-        result = env.run_command(["git", "branch", "--list", branch], cwd=mux_repo_path)
-        assert branch not in result.stdout, f"Branch {branch} should be deleted"
-
-    # Verify third branch still exists
+    assert_branches_deleted(env, mux_repo_path, [wt.branch for wt in removed])
     result = env.run_command(["git", "branch", "--list", branch3], cwd=mux_repo_path)
     assert branch3 in result.stdout, f"Branch {branch3} should still exist"
 
@@ -926,17 +936,11 @@ def test_remove_multiple_with_keep_branch(
     branch1 = "multi-keep-one"
     branch2 = "multi-keep-two"
 
-    run_workmux_add(env, workmux_exe_path, mux_repo_path, branch1)
-    run_workmux_add(env, workmux_exe_path, mux_repo_path, branch2)
+    worktrees = add_worktrees(env, workmux_exe_path, mux_repo_path, [branch1, branch2])
 
-    worktree1 = get_worktree_path(mux_repo_path, branch1)
-    worktree2 = get_worktree_path(mux_repo_path, branch2)
+    create_commit(env, worktrees[0].path, "feat: work one")
+    create_commit(env, worktrees[1].path, "feat: work two")
 
-    # Add unmerged commits (should not prompt because --keep-branch doesn't delete branches)
-    create_commit(env, worktree1, "feat: work one")
-    create_commit(env, worktree2, "feat: work two")
-
-    # Remove both with --keep-branch (no confirmation needed)
     run_workmux_remove(
         env,
         workmux_exe_path,
@@ -945,14 +949,8 @@ def test_remove_multiple_with_keep_branch(
         keep_branch=True,
     )
 
-    # Verify worktrees were removed
-    assert not worktree1.exists(), "Worktree 1 should be removed"
-    assert not worktree2.exists(), "Worktree 2 should be removed"
-
-    # Verify branches still exist
-    for branch in [branch1, branch2]:
-        result = env.run_command(["git", "branch", "--list", branch], cwd=mux_repo_path)
-        assert branch in result.stdout, f"Branch {branch} should still exist"
+    assert_worktrees_removed(worktrees)
+    assert_branches_present(env, mux_repo_path, [wt.branch for wt in worktrees])
 
 
 def test_remove_branch_merged_into_local_main_not_remote(

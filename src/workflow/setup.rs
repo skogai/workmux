@@ -13,6 +13,13 @@ use tracing::{debug, info};
 use super::file_ops::{handle_file_operations, symlink_claude_local_md};
 use super::types::CreateResult;
 
+pub fn resolve_window_placement_target(
+    mux: &dyn Multiplexer,
+    config: &config::Config,
+) -> Result<Option<String>> {
+    mux.resolve_window_placement_target(config.window_placement())
+}
+
 /// Sets up the terminal window, files, and hooks for a worktree.
 /// This is the shared logic between `create` and `open`.
 ///
@@ -36,15 +43,6 @@ pub fn setup_environment(
     agent: Option<&str>,
     after_window: Option<String>,
 ) -> Result<CreateResult> {
-    // Resolve agent name through the agents map once, use everywhere
-    let agent = agent.map(|a| {
-        config
-            .agents
-            .get(a)
-            .map(|e| e.command.as_str())
-            .unwrap_or(a)
-    });
-
     debug!(
         branch = branch_name,
         handle = handle,
@@ -186,37 +184,41 @@ pub fn setup_environment(
             let panes = window_plans[0].panes.as_deref().unwrap_or(&[]);
             let resolved_panes = resolve_pane_configuration(panes, config, agent);
 
-            let initial_pane_id =
-                if let Some(parent_session) = options.window_session_name.as_deref() {
-                    let parent_session_full_name = parent_session.to_string();
-                    if mux.session_exists(&parent_session_full_name)? {
-                        mux.create_window_in_session(CreateWindowInSessionParams {
-                            session_name: &parent_session_full_name,
-                            name: Some(&mux_target_full_name),
-                            cwd: effective_working_dir,
-                        })
-                        .context("Failed to create window in session")?
-                    } else {
-                        mux.create_session(CreateSessionParams {
-                            prefix: "",
-                            name: &parent_session_full_name,
-                            cwd: effective_working_dir,
-                            initial_window_name: Some(&mux_target_full_name),
-                        })
-                        .context("Failed to create session")?
-                    }
-                } else {
-                    let last_wm_window = after_window
-                        .or_else(|| mux.find_last_window_with_prefix(prefix).unwrap_or(None));
-
-                    mux.create_window(CreateWindowParams {
-                        prefix,
-                        name: target_window_name,
+            let initial_pane_id = if let Some(parent_session) =
+                options.window_session_name.as_deref()
+            {
+                let parent_session_full_name = parent_session.to_string();
+                if mux.session_exists(&parent_session_full_name)? {
+                    mux.create_window_in_session(CreateWindowInSessionParams {
+                        session_name: &parent_session_full_name,
+                        name: Some(&mux_target_full_name),
                         cwd: effective_working_dir,
-                        after_window: last_wm_window.as_deref(),
                     })
-                    .context("Failed to create window")?
+                    .context("Failed to create window in session")?
+                } else {
+                    mux.create_session(CreateSessionParams {
+                        prefix: "",
+                        name: &parent_session_full_name,
+                        cwd: effective_working_dir,
+                        initial_window_name: Some(&mux_target_full_name),
+                    })
+                    .context("Failed to create session")?
+                }
+            } else {
+                let placement_window_id = if after_window.is_some() {
+                    None
+                } else {
+                    resolve_window_placement_target(mux, config)?
                 };
+                let insertion_target = after_window.as_deref().or(placement_window_id.as_deref());
+                mux.create_window(CreateWindowParams {
+                    prefix,
+                    name: target_window_name,
+                    cwd: effective_working_dir,
+                    after_window: insertion_target,
+                })
+                .context("Failed to create window")?
+            };
             info!(
                 branch = branch_name,
                 handle = handle,
@@ -224,6 +226,11 @@ pub fn setup_environment(
                 pane_id = %initial_pane_id,
                 "setup_environment:window created"
             );
+
+            if let Some(token) = options.window_token.as_deref() {
+                mux.set_window_ownership(&initial_pane_id, token, options.primary_window)
+                    .context("Failed to attach worktree identity to window")?;
+            }
 
             let result = mux
                 .setup_panes(
@@ -378,29 +385,26 @@ fn pre_boot_lima_vm(
         return Ok(None);
     }
 
-    let effective_agent = resolve_effective_agent(config, agent);
     let shell = mux.get_default_shell()?;
 
     // Check if any pane will actually need Lima wrapping by resolving
     // commands the same way setup_panes does (respects run_commands flag).
     let any_pane_needs_lima = panes.iter().any(|pane_config| {
-        let resolved = crate::multiplexer::util::resolve_pane_command(
+        let resolved = crate::multiplexer::util::resolve_pane_command_with_config(
             pane_config.command.as_deref(),
             options.run_pane_commands,
             options.prompt_file_path.as_deref(),
             working_dir,
-            effective_agent,
+            config,
+            agent,
             &shell,
-            config.agent_type.as_deref(),
         );
         if resolved.is_none() {
             return false;
         }
-        let is_agent_pane = pane_config.command.as_deref().is_some_and(|cmd| {
-            effective_agent.is_some_and(|agent_cmd| {
-                pane_runs_agent(cmd, agent_cmd, config.agent_type.as_deref())
-            })
-        });
+        let is_agent_pane = resolved
+            .as_ref()
+            .is_some_and(|resolved| resolved.selected_agent.is_some());
         match config.sandbox.target() {
             crate::config::SandboxTarget::All => true,
             crate::config::SandboxTarget::Agent => is_agent_pane,
@@ -416,23 +420,22 @@ fn pre_boot_lima_vm(
     Ok(Some(vm_name))
 }
 
-fn resolve_effective_agent<'a>(
-    config: &'a config::Config,
-    cli_agent: Option<&'a str>,
-) -> Option<&'a str> {
+fn resolve_effective_agent(config: &config::Config, cli_agent: Option<&str>) -> Option<String> {
     cli_agent
         .map(|agent| {
             config
                 .agents
                 .get(agent)
-                .map(|entry| entry.command.as_str())
-                .unwrap_or(agent)
+                .map(|entry| entry.command_or_default(agent))
+                .unwrap_or_else(|| agent.to_string())
         })
-        .or(config.agent.as_deref())
+        .or_else(|| config.agent.clone())
 }
 
 fn pane_runs_agent(command: &str, agent_command: &str, agent_type: Option<&str>) -> bool {
-    command == "<agent>"
+    let trimmed = command.trim();
+    trimmed == "<agent>"
+        || (trimmed.starts_with("<agent:") && trimmed.ends_with('>'))
         || crate::multiplexer::agent::is_known_agent(command)
         || config::is_agent_command(command, agent_command)
         || agent_type.is_some_and(|kind| config::is_agent_command(command, kind))
@@ -446,32 +449,50 @@ pub fn resolve_pane_configuration(
     let Some(agent_cmd) = agent else {
         return original_panes.to_vec();
     };
+    let resolved_agent = config
+        .agents
+        .get(agent_cmd)
+        .map(|entry| entry.command_or_default(agent_cmd))
+        .unwrap_or_else(|| agent_cmd.to_string());
+    let injected_agent = "<agent>".to_string();
 
     if original_panes.iter().any(|pane| {
         pane.command
             .as_deref()
-            .is_some_and(|cmd| pane_runs_agent(cmd, agent_cmd, config.agent_type.as_deref()))
+            .is_some_and(|cmd| pane_runs_agent(cmd, &resolved_agent, config.agent_type.as_deref()))
     }) {
         return original_panes.to_vec();
     }
 
     let mut panes = original_panes.to_vec();
 
-    if let Some(focused) = panes.iter_mut().find(|pane| pane.focus) {
-        focused.command = Some(agent_cmd.to_string());
+    // Inject the agent only into a pane that has no explicit command (a plain
+    // shell), preferring the focused one. Never overwrite an explicit command
+    // such as `nvim` or a dev server: those panes are deliberately configured
+    // and must not be replaced with a second agent.
+    if let Some(focused) = panes
+        .iter_mut()
+        .find(|pane| pane.focus && pane.command.is_none())
+    {
+        focused.command = Some(injected_agent);
+        return panes;
+    }
+    if let Some(first) = panes.iter_mut().find(|pane| pane.command.is_none()) {
+        first.command = Some(injected_agent);
         return panes;
     }
 
-    if let Some(first) = panes.get_mut(0) {
-        first.command = Some(agent_cmd.to_string());
-        return panes;
+    // With no panes at all (default layout), create a fresh agent pane.
+    if panes.is_empty() {
+        return vec![config::PaneConfig {
+            command: Some(injected_agent),
+            focus: true,
+            ..Default::default()
+        }];
     }
 
-    vec![config::PaneConfig {
-        command: Some(agent_cmd.to_string()),
-        focus: true,
-        ..Default::default()
-    }]
+    // Every pane has an explicit command: leave the layout untouched.
+    panes
 }
 
 /// Write a prompt file for agent consumption.
@@ -551,6 +572,70 @@ fn resolve_git_exclude_path(dir: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Validates that a prompt will actually be consumed by an agent pane.
+///
+/// This prevents the case where a user provides `-p "some prompt"` but no pane
+/// is configured to run an agent that would receive it.
+fn validate_prompt_consumption(
+    panes: &[config::PaneConfig],
+    cli_agent: Option<&str>,
+    config: &config::Config,
+    options: &super::types::SetupOptions,
+) -> Result<()> {
+    if !options.run_pane_commands {
+        return Err(anyhow!(
+            "Prompt provided (-p/-P/-e) but pane commands are disabled (--no-pane-cmds). \
+             The prompt would be ignored."
+        ));
+    }
+
+    // Known agent commands always consume prompts (they have their own agent
+    // profile), so the prompt is consumed regardless of whether a global agent
+    // is configured.
+    let has_self_identifying_agent = panes.iter().any(|pane| {
+        pane.command
+            .as_deref()
+            .is_some_and(crate::multiplexer::agent::is_known_agent)
+    });
+
+    if has_self_identifying_agent {
+        return Ok(());
+    }
+
+    let effective_agent = resolve_effective_agent(config, cli_agent);
+
+    let Some(agent_cmd) = effective_agent else {
+        return Err(anyhow!(
+            "Prompt provided but no agent is configured to consume it. \
+             Set 'agent' in config or use -a/--agent flag."
+        ));
+    };
+
+    let consumes_prompt = panes.iter().any(|pane| {
+        pane.command
+            .as_deref()
+            .map(|cmd| pane_runs_agent(cmd, &agent_cmd, config.agent_type.as_deref()))
+            .unwrap_or(false)
+    });
+
+    if !consumes_prompt {
+        let commands: Vec<_> = panes
+            .iter()
+            .map(|p| p.command.as_deref().unwrap_or("<shell>"))
+            .collect();
+
+        return Err(anyhow!(
+            "Prompt provided, but no pane is configured to run the agent '{}'.\n\
+             Resolved pane commands: {:?}\n\
+             Ensure your panes config includes '<agent>' or runs the configured agent.",
+            agent_cmd,
+            commands
+        ));
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -586,10 +671,10 @@ mod tests {
     }
 
     #[test]
-    fn resolve_pane_configuration_agent_sets_focused_pane() {
+    fn resolve_pane_configuration_preserves_explicit_commands() {
         let original_panes = vec![
             config::PaneConfig {
-                command: Some("vim".to_string()),
+                command: Some("nvim".to_string()),
                 ..Default::default()
             },
             config::PaneConfig {
@@ -604,23 +689,65 @@ mod tests {
             &make_config_with_agent(Some("claude")),
             Some("claude"),
         );
-        assert_eq!(result[0].command, Some("vim".to_string()));
-        assert_eq!(result[1].command, Some("claude".to_string()));
+        assert_eq!(result[0].command, Some("nvim".to_string()));
+        assert_eq!(result[1].command, Some("npm run dev".to_string()));
     }
 
     #[test]
-    fn resolve_pane_configuration_agent_sets_first_pane_when_no_focus() {
+    fn resolve_pane_configuration_preserves_single_explicit_command() {
         let original_panes = vec![config::PaneConfig {
-            command: Some("vim".to_string()),
+            command: Some("nvim".to_string()),
             ..Default::default()
         }];
+
+        let result = resolve_pane_configuration(
+            &original_panes,
+            &make_config_with_agent(Some("pi")),
+            Some("pi"),
+        );
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].command, Some("nvim".to_string()));
+    }
+
+    #[test]
+    fn resolve_pane_configuration_agent_sets_focused_plain_shell_pane() {
+        let original_panes = vec![
+            config::PaneConfig {
+                command: Some("nvim".to_string()),
+                ..Default::default()
+            },
+            config::PaneConfig {
+                focus: true,
+                ..Default::default()
+            },
+        ];
 
         let result = resolve_pane_configuration(
             &original_panes,
             &make_config_with_agent(Some("claude")),
             Some("claude"),
         );
-        assert_eq!(result[0].command, Some("claude".to_string()));
+        assert_eq!(result[0].command, Some("nvim".to_string()));
+        assert_eq!(result[1].command, Some("<agent>".to_string()));
+    }
+
+    #[test]
+    fn resolve_pane_configuration_agent_sets_first_plain_shell_pane_when_no_focus() {
+        let original_panes = vec![
+            config::PaneConfig {
+                command: Some("nvim".to_string()),
+                ..Default::default()
+            },
+            config::PaneConfig::default(),
+        ];
+
+        let result = resolve_pane_configuration(
+            &original_panes,
+            &make_config_with_agent(Some("pi")),
+            Some("pi"),
+        );
+        assert_eq!(result[0].command, Some("nvim".to_string()));
+        assert_eq!(result[1].command, Some("<agent>".to_string()));
     }
 
     #[test]
@@ -631,8 +758,30 @@ mod tests {
             Some("claude"),
         );
         assert_eq!(result.len(), 1);
-        assert_eq!(result[0].command, Some("claude".to_string()));
+        assert_eq!(result[0].command, Some("<agent>".to_string()));
         assert!(result[0].focus);
+    }
+
+    #[test]
+    fn resolve_pane_configuration_preserves_named_profile_selector() {
+        let original_panes = vec![config::PaneConfig {
+            command: Some("nvim".to_string()),
+            focus: true,
+            ..Default::default()
+        }];
+        let mut config = make_config_with_agent(Some("cc-work"));
+        config.agents.insert(
+            "cc-work".to_string(),
+            config::AgentEntry {
+                command: Some("claude".to_string()),
+                agent_type: Some("claude".to_string()),
+                args: vec!["-p".to_string()],
+                env: std::collections::BTreeMap::new(),
+            },
+        );
+
+        let result = resolve_pane_configuration(&original_panes, &config, Some("cc-work"));
+        assert_eq!(result[0].command, Some("nvim".to_string()));
     }
 
     // --- validate_prompt_consumption tests ---
@@ -666,21 +815,44 @@ mod tests {
             target_window_name: None,
             target_session_name: None,
             window_session_name: None,
+            window_token: None,
+            primary_window: true,
             resume_mode: crate::multiplexer::types::ResumeMode::default(),
         }
     }
 
-    #[test]
-    fn validate_prompt_errors_when_pane_commands_disabled() {
-        let panes = vec![config::PaneConfig {
-            command: Some("<agent>".to_string()),
+    fn prompt_pane(command: &str) -> config::PaneConfig {
+        config::PaneConfig {
+            command: Some(command.into()),
             focus: true,
             ..Default::default()
-        }];
-        let config = make_config_with_agent(Some("claude"));
-        let options = make_options_with_prompt(false); // pane commands disabled
+        }
+    }
 
-        let result = super::validate_prompt_consumption(&panes, None, &config, &options);
+    fn split_prompt_pane(command: &str) -> config::PaneConfig {
+        config::PaneConfig {
+            command: Some(command.into()),
+            split: Some(config::SplitDirection::Horizontal),
+            ..Default::default()
+        }
+    }
+
+    fn validate_prompt(
+        panes: &[config::PaneConfig],
+        cli_agent: Option<&str>,
+        config: &config::Config,
+        run_pane_commands: bool,
+    ) -> anyhow::Result<()> {
+        let options = make_options_with_prompt(run_pane_commands);
+        super::validate_prompt_consumption(panes, cli_agent, config, &options)
+    }
+
+    #[test]
+    fn validate_prompt_errors_when_pane_commands_disabled() {
+        let panes = vec![prompt_pane("<agent>")];
+        let config = make_config_with_agent(Some("claude"));
+
+        let result = validate_prompt(&panes, None, &config, false);
         assert!(result.is_err());
         assert!(
             result
@@ -692,15 +864,10 @@ mod tests {
 
     #[test]
     fn validate_prompt_errors_when_no_agent_configured() {
-        let panes = vec![config::PaneConfig {
-            command: Some("vim".to_string()),
-            focus: true,
-            ..Default::default()
-        }];
+        let panes = vec![prompt_pane("vim")];
         let config = make_config_with_agent(None); // no agent
-        let options = make_options_with_prompt(true);
 
-        let result = super::validate_prompt_consumption(&panes, None, &config, &options);
+        let result = validate_prompt(&panes, None, &config, true);
         assert!(result.is_err());
         assert!(
             result
@@ -717,16 +884,11 @@ mod tests {
                 focus: true,
                 ..Default::default()
             },
-            config::PaneConfig {
-                command: Some("clear".to_string()),
-                split: Some(config::SplitDirection::Horizontal),
-                ..Default::default()
-            },
+            split_prompt_pane("clear"),
         ];
         let config = make_config_with_agent(Some("claude"));
-        let options = make_options_with_prompt(true);
 
-        let result = super::validate_prompt_consumption(&panes, None, &config, &options);
+        let result = validate_prompt(&panes, None, &config, true);
         assert!(result.is_err());
         let err_msg = result.unwrap_err().to_string();
         assert!(err_msg.contains("no pane is configured to run the agent"));
@@ -735,101 +897,73 @@ mod tests {
 
     #[test]
     fn validate_prompt_succeeds_with_agent_placeholder() {
-        let panes = vec![config::PaneConfig {
-            command: Some("<agent>".to_string()),
-            focus: true,
-            ..Default::default()
-        }];
+        let panes = vec![prompt_pane("<agent>")];
         let config = make_config_with_agent(Some("claude"));
-        let options = make_options_with_prompt(true);
 
-        let result = super::validate_prompt_consumption(&panes, None, &config, &options);
-        assert!(result.is_ok());
+        assert!(validate_prompt(&panes, None, &config, true).is_ok());
     }
 
     #[test]
     fn validate_prompt_succeeds_with_matching_agent_command() {
-        let panes = vec![config::PaneConfig {
-            command: Some("claude".to_string()),
-            focus: true,
-            ..Default::default()
-        }];
+        let panes = vec![prompt_pane("claude")];
         let config = make_config_with_agent(Some("claude"));
-        let options = make_options_with_prompt(true);
 
-        let result = super::validate_prompt_consumption(&panes, None, &config, &options);
-        assert!(result.is_ok());
+        assert!(validate_prompt(&panes, None, &config, true).is_ok());
     }
 
     #[test]
     fn validate_prompt_succeeds_with_typed_agent_wrapper() {
-        let panes = vec![config::PaneConfig {
-            command: Some("claudeg --dangerously-skip-permissions".to_string()),
-            focus: true,
-            ..Default::default()
-        }];
+        let panes = vec![prompt_pane("claudeg --dangerously-skip-permissions")];
         let config =
             make_config_with_typed_agent("claudeg --dangerously-skip-permissions", "claude");
-        let options = make_options_with_prompt(true);
 
-        let result = super::validate_prompt_consumption(&panes, None, &config, &options);
-        assert!(result.is_ok());
+        assert!(validate_prompt(&panes, None, &config, true).is_ok());
     }
 
     #[test]
     fn validate_prompt_cli_agent_overrides_config() {
-        let panes = vec![config::PaneConfig {
-            command: Some("my-custom-agent".to_string()),
-            focus: true,
-            ..Default::default()
-        }];
+        let panes = vec![prompt_pane("my-custom-agent")];
         let config = make_config_with_agent(Some("claude")); // config says claude
-        let options = make_options_with_prompt(true);
 
         // CLI agent is my-custom-agent, which matches the pane
-        let result =
-            super::validate_prompt_consumption(&panes, Some("my-custom-agent"), &config, &options);
-        assert!(result.is_ok());
+        assert!(validate_prompt(&panes, Some("my-custom-agent"), &config, true).is_ok());
 
         // CLI agent is None, falls back to config (claude), which doesn't match
-        let result = super::validate_prompt_consumption(&panes, None, &config, &options);
-        assert!(result.is_err());
+        assert!(validate_prompt(&panes, None, &config, true).is_err());
     }
 
     #[test]
     fn validate_prompt_succeeds_when_any_pane_matches() {
         let panes = vec![
             config::PaneConfig {
-                command: Some("vim".to_string()), // doesn't match
+                command: Some("vim".into()), // doesn't match
                 ..Default::default()
             },
             config::PaneConfig {
-                command: Some("claude --verbose".to_string()), // matches
                 focus: true,
-                split: Some(config::SplitDirection::Horizontal),
-                ..Default::default()
+                ..split_prompt_pane("claude --verbose") // matches
             },
         ];
         let config = make_config_with_agent(Some("claude"));
-        let options = make_options_with_prompt(true);
 
-        let result = super::validate_prompt_consumption(&panes, None, &config, &options);
-        assert!(result.is_ok());
+        assert!(validate_prompt(&panes, None, &config, true).is_ok());
     }
 
     #[test]
     fn validate_prompt_succeeds_with_known_agent_command() {
-        let panes = vec![config::PaneConfig {
-            command: Some("codex --yolo".to_string()),
-            focus: true,
-            ..Default::default()
-        }];
+        let panes = vec![prompt_pane("codex --yolo")];
         let config = make_config_with_agent(None); // no global agent
-        let options = make_options_with_prompt(true);
 
         // Known agent command should pass validation even without global agent
-        let result = super::validate_prompt_consumption(&panes, None, &config, &options);
-        assert!(result.is_ok());
+        assert!(validate_prompt(&panes, None, &config, true).is_ok());
+    }
+
+    #[test]
+    fn validate_prompt_succeeds_with_quoted_env_agent_command() {
+        let panes = vec![prompt_pane("env FOO='bar baz' claude --verbose")];
+        let config = make_config_with_agent(Some("claude"));
+
+        assert!(validate_prompt(&panes, None, &config, true).is_ok());
     }
 
     #[test]
@@ -930,68 +1064,4 @@ mod tests {
         let content = std::fs::read_to_string(&path).unwrap();
         assert_eq!(content, "test prompt");
     }
-}
-
-/// Validates that a prompt will actually be consumed by an agent pane.
-///
-/// This prevents the case where a user provides `-p "some prompt"` but no pane
-/// is configured to run an agent that would receive it.
-fn validate_prompt_consumption(
-    panes: &[config::PaneConfig],
-    cli_agent: Option<&str>,
-    config: &config::Config,
-    options: &super::types::SetupOptions,
-) -> Result<()> {
-    if !options.run_pane_commands {
-        return Err(anyhow!(
-            "Prompt provided (-p/-P/-e) but pane commands are disabled (--no-pane-cmds). \
-             The prompt would be ignored."
-        ));
-    }
-
-    // Known agent commands always consume prompts (they have their own agent
-    // profile), so the prompt is consumed regardless of whether a global agent
-    // is configured.
-    let has_self_identifying_agent = panes.iter().any(|pane| {
-        pane.command
-            .as_deref()
-            .is_some_and(crate::multiplexer::agent::is_known_agent)
-    });
-
-    if has_self_identifying_agent {
-        return Ok(());
-    }
-
-    let effective_agent = resolve_effective_agent(config, cli_agent);
-
-    let Some(agent_cmd) = effective_agent else {
-        return Err(anyhow!(
-            "Prompt provided but no agent is configured to consume it. \
-             Set 'agent' in config or use -a/--agent flag."
-        ));
-    };
-
-    let consumes_prompt = panes.iter().any(|pane| {
-        pane.command
-            .as_deref()
-            .map(|cmd| pane_runs_agent(cmd, agent_cmd, config.agent_type.as_deref()))
-            .unwrap_or(false)
-    });
-
-    if !consumes_prompt {
-        let commands: Vec<_> = panes
-            .iter()
-            .map(|p| p.command.as_deref().unwrap_or("<shell>"))
-            .collect();
-
-        return Err(anyhow!(
-            "Prompt provided, but no pane is configured to run the agent '{}'.\n\
-             Resolved pane commands: {:?}\n\
-             Ensure your panes config includes '<agent>' or runs the configured agent.",
-            agent_cmd,
-            commands
-        ));
-    }
-
-    Ok(())
 }

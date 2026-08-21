@@ -40,6 +40,26 @@ pub fn remove(
     keep_branch: bool,
     context: &WorkflowContext,
 ) -> Result<RemoveResult> {
+    remove_with_hook_output(handle, force, keep_branch, context, true)
+}
+
+/// Remove a worktree while keeping hook output away from the terminal.
+pub fn remove_quiet(
+    handle: &str,
+    force: bool,
+    keep_branch: bool,
+    context: &WorkflowContext,
+) -> Result<RemoveResult> {
+    remove_with_hook_output(handle, force, keep_branch, context, false)
+}
+
+fn remove_with_hook_output(
+    handle: &str,
+    force: bool,
+    keep_branch: bool,
+    context: &WorkflowContext,
+    show_hook_output: bool,
+) -> Result<RemoveResult> {
     info!(handle = handle, force, keep_branch, "remove:start");
 
     // Get worktree path and branch - this also validates that the worktree exists
@@ -77,23 +97,7 @@ pub fn remove(
     let mode = get_worktree_mode(actual_handle);
 
     // Safety Check: Prevent deleting the main worktree itself, regardless of branch.
-    let is_main_worktree = match (
-        worktree_path.canonicalize(),
-        context.main_worktree_root.canonicalize(),
-    ) {
-        (Ok(canon_wt_path), Ok(canon_main_path)) => {
-            // Best case: both paths exist and can be resolved. This is the most reliable check.
-            canon_wt_path == canon_main_path
-        }
-        _ => {
-            // Fallback: If canonicalization fails on either path (e.g., directory was
-            // manually removed, broken symlink), compare the raw paths provided by git.
-            // This is a critical safety net.
-            worktree_path == context.main_worktree_root
-        }
-    };
-
-    if is_main_worktree {
+    if context.is_main_worktree(&worktree_path) {
         return Err(anyhow!(
             "Cannot remove branch '{}' because it is checked out in the main worktree at '{}'. \
             Switch the main worktree to a different branch first, or create a linked worktree for '{}'.",
@@ -144,9 +148,12 @@ pub fn remove(
         &branch_name,
         actual_handle,
         &worktree_path,
-        force,
-        keep_branch,
-        false, // no_hooks: run hooks normally for user-initiated remove
+        cleanup::CleanupOptions {
+            force,
+            keep_branch,
+            no_hooks: false,
+            show_hook_output,
+        },
     )?;
 
     // Navigate to the main branch window/session and close the source

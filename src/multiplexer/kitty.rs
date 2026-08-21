@@ -14,14 +14,11 @@ use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::thread;
 use std::time::Duration;
 
-use super::agent;
-use super::handshake::UnixPipeHandshake;
+use super::Multiplexer;
 use super::types::*;
 use super::util;
-use super::{Multiplexer, PaneHandshake};
 
 /// Kitty process info from `foreground_processes` in ls output
 #[derive(Debug, Deserialize)]
@@ -183,6 +180,33 @@ impl KittyBackend {
             .collect()
     }
 
+    /// Collect window IDs for tabs matching `full_name`, deduplicated by `tab_id`.
+    ///
+    /// Uses `window_id` (not `tab_id`) because kitty's `--match id:N` resolves
+    /// window IDs, not tab IDs.
+    fn scoped_tab_window_ids(&self, full_name: &str) -> Result<Vec<u64>> {
+        let panes = self.list_panes()?;
+        let scoped_panes = self.panes_in_current_scope(&panes);
+        let mut seen_tabs = HashSet::new();
+        Ok(scoped_panes
+            .iter()
+            .filter(|p| p.tab_title == full_name)
+            .filter(|p| seen_tabs.insert(p.tab_id))
+            .map(|p| p.window_id)
+            .collect())
+    }
+
+    /// Return the first scoped tab's window ID for `full_name`.
+    fn first_scoped_tab_window_id(&self, full_name: &str) -> Result<u64> {
+        let panes = self.list_panes()?;
+        let scoped_panes = self.panes_in_current_scope(&panes);
+        let target = scoped_panes
+            .iter()
+            .find(|p| p.tab_title == full_name)
+            .ok_or_else(|| anyhow!("Window '{}' not found", full_name))?;
+        Ok(target.window_id)
+    }
+
     /// Set the tab title for a window.
     #[allow(dead_code)]
     fn set_tab_title(&self, window_id: &str, title: &str) -> Result<()> {
@@ -198,6 +222,52 @@ impl KittyBackend {
         Ok(())
     }
 
+    fn split_pane_args(
+        target_pane_id: &str,
+        direction: SplitDirection,
+        cwd: &Path,
+        percentage: Option<u8>,
+        command: Option<&str>,
+    ) -> Result<Vec<String>> {
+        // kitty's naming refers to the split line orientation, opposite of tmux:
+        //   hsplit = horizontal divider = top/bottom panes
+        //   vsplit = vertical divider   = left/right panes
+        let location_arg = match direction {
+            SplitDirection::Horizontal => "vsplit",
+            SplitDirection::Vertical => "hsplit",
+            SplitDirection::Stacked => {
+                return Err(anyhow!(
+                    "split: stacked is only supported by the Zellij backend"
+                ));
+            }
+        };
+
+        let target = format!("id:{}", target_pane_id);
+        let mut args = vec![
+            "launch".to_string(),
+            "--location".to_string(),
+            location_arg.to_string(),
+            "--match".to_string(),
+            target.clone(),
+            "--next-to".to_string(),
+            target,
+            "--cwd".to_string(),
+            cwd.to_string_lossy().into_owned(),
+        ];
+
+        if let Some(percentage) = percentage {
+            args.push("--bias".to_string());
+            args.push(percentage.to_string());
+        }
+
+        // Pass command as separate argv tokens for kitten @ launch
+        if let Some(command) = command {
+            args.extend(["sh".to_string(), "-c".to_string(), command.to_string()]);
+        }
+
+        Ok(args)
+    }
+
     /// Internal split pane implementation.
     fn split_pane_internal(
         &self,
@@ -205,36 +275,11 @@ impl KittyBackend {
         direction: SplitDirection,
         cwd: &Path,
         _size: Option<u16>,
-        _percentage: Option<u8>,
+        percentage: Option<u8>,
         command: Option<&str>,
     ) -> Result<String> {
-        // kitty's naming refers to the split line orientation, opposite of tmux:
-        //   hsplit = horizontal divider = top/bottom panes
-        //   vsplit = vertical divider   = left/right panes
-        let location_arg = match direction {
-            SplitDirection::Horizontal => "vsplit",
-            SplitDirection::Vertical => "hsplit",
-        };
-
-        let cwd_str = cwd.to_string_lossy();
-        let match_arg = format!("id:{}", target_pane_id);
-
-        let mut args = vec![
-            "launch",
-            "--location",
-            location_arg,
-            "--match",
-            &match_arg,
-            "--cwd",
-            &*cwd_str,
-        ];
-
-        // Pass command as separate argv tokens for kitten @ launch
-        if let Some(cmd) = command {
-            args.push("sh");
-            args.push("-c");
-            args.push(cmd);
-        }
+        let args = Self::split_pane_args(target_pane_id, direction, cwd, percentage, command)?;
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
         let output = self
             .kitten_cmd()
@@ -244,6 +289,18 @@ impl KittyBackend {
 
         // kitten @ launch returns the new window ID
         Ok(output.trim().to_string())
+    }
+
+    fn live_pane_snapshot(p: FlatPane) -> util::LivePaneSnapshot {
+        util::LivePaneSnapshot {
+            pane_id: p.window_id.to_string(),
+            pid: Some(p.foreground_pid.unwrap_or(p.pid)),
+            current_command: p.foreground_command.or_else(|| Some("unknown".to_string())),
+            working_dir: p.cwd,
+            title: p.title,
+            session: format!("os-window-{}", p.os_window_id),
+            window: p.tab_title,
+        }
     }
 }
 
@@ -306,22 +363,10 @@ impl Multiplexer for KittyBackend {
         ))
     }
 
-    fn session_exists(&self, _full_name: &str) -> Result<bool> {
-        Ok(false)
-    }
-
-    fn kill_session(&self, _full_name: &str) -> Result<()> {
-        Ok(())
-    }
-
     fn schedule_session_close(&self, _full_name: &str, _delay: Duration) -> Result<()> {
         Err(anyhow!(
             "Session mode is not supported in Kitty. Use window mode instead."
         ))
-    }
-
-    fn get_all_session_names(&self) -> Result<HashSet<String>> {
-        Ok(HashSet::new())
     }
 
     fn wait_until_session_closed(&self, _full_session_name: &str) -> Result<()> {
@@ -370,19 +415,7 @@ impl Multiplexer for KittyBackend {
     }
 
     fn kill_window(&self, full_name: &str) -> Result<()> {
-        let panes = self.list_panes()?;
-        let scoped_panes = self.panes_in_current_scope(&panes);
-
-        // Use window_id (not tab_id) because kitty's --match id:N resolves
-        // window IDs, not tab IDs. One window per tab is enough since
-        // close-tab closes the entire tab containing the matched window.
-        let mut seen_tabs = HashSet::new();
-        let window_ids: Vec<u64> = scoped_panes
-            .iter()
-            .filter(|p| p.tab_title == full_name)
-            .filter(|p| seen_tabs.insert(p.tab_id))
-            .map(|p| p.window_id)
-            .collect();
+        let window_ids = self.scoped_tab_window_ids(full_name)?;
 
         if window_ids.is_empty() {
             return Ok(()); // Already gone
@@ -398,18 +431,7 @@ impl Multiplexer for KittyBackend {
     }
 
     fn schedule_window_close(&self, full_name: &str, delay: Duration) -> Result<()> {
-        let panes = self.list_panes()?;
-        let scoped_panes = self.panes_in_current_scope(&panes);
-
-        // Use window_id (not tab_id) because kitty's --match id:N resolves
-        // window IDs, not tab IDs.
-        let mut seen_tabs = HashSet::new();
-        let window_ids: Vec<u64> = scoped_panes
-            .iter()
-            .filter(|p| p.tab_title == full_name)
-            .filter(|p| seen_tabs.insert(p.tab_id))
-            .map(|p| p.window_id)
-            .collect();
+        let window_ids = self.scoped_tab_window_ids(full_name)?;
 
         if window_ids.is_empty() {
             return Ok(());
@@ -434,35 +456,22 @@ impl Multiplexer for KittyBackend {
     }
 
     fn run_deferred_script(&self, script: &str) -> Result<()> {
-        // Run the script in the background using nohup
-        let bg_script = format!("nohup sh -c '{}' >/dev/null 2>&1 &", script);
-        Cmd::new("sh").args(&["-c", &bg_script]).run()?;
-        Ok(())
+        util::run_detached_sh_c(script)
     }
 
     fn shell_select_window_cmd(&self, full_name: &str) -> Result<String> {
-        let panes = self.list_panes()?;
-        let scoped_panes = self.panes_in_current_scope(&panes);
-        let target = scoped_panes
-            .iter()
-            .find(|p| p.tab_title == full_name)
-            .ok_or_else(|| anyhow!("Window '{}' not found", full_name))?;
+        let window_id = self.first_scoped_tab_window_id(full_name)?;
         Ok(format!(
             "kitten @ focus-tab --match 'id:{}' >/dev/null 2>&1",
-            target.window_id
+            window_id
         ))
     }
 
     fn shell_kill_window_cmd(&self, full_name: &str) -> Result<String> {
-        let panes = self.list_panes()?;
-        let scoped_panes = self.panes_in_current_scope(&panes);
-        let target = scoped_panes
-            .iter()
-            .find(|p| p.tab_title == full_name)
-            .ok_or_else(|| anyhow!("Window '{}' not found", full_name))?;
+        let window_id = self.first_scoped_tab_window_id(full_name)?;
         Ok(format!(
             "kitten @ close-tab --match 'id:{}' >/dev/null 2>&1",
-            target.window_id
+            window_id
         ))
     }
 
@@ -480,32 +489,12 @@ impl Multiplexer for KittyBackend {
 
     fn select_window(&self, prefix: &str, name: &str) -> Result<()> {
         let full_name = util::prefixed(prefix, name);
-        let panes = self.list_panes()?;
-        let scoped_panes = self.panes_in_current_scope(&panes);
-
-        // Find tab by tab_title
-        let target = scoped_panes
-            .iter()
-            .find(|p| p.tab_title == full_name)
-            .ok_or_else(|| anyhow!("Window '{}' not found", full_name))?;
-
-        // Use window_id (not tab_id) because kitty's --match id:N resolves
-        // window IDs, not tab IDs.
+        let window_id = self.first_scoped_tab_window_id(&full_name)?;
         self.kitten_cmd()
-            .args(&["focus-tab", "--match", &format!("id:{}", target.window_id)])
+            .args(&["focus-tab", "--match", &format!("id:{}", window_id)])
             .run()
             .context("Failed to focus tab")?;
         Ok(())
-    }
-
-    fn window_exists(&self, prefix: &str, name: &str) -> Result<bool> {
-        let full_name = util::prefixed(prefix, name);
-        self.window_exists_by_full_name(&full_name)
-    }
-
-    fn window_exists_by_full_name(&self, full_name: &str) -> Result<bool> {
-        let names = self.get_all_window_names()?;
-        Ok(names.contains(full_name))
     }
 
     fn current_window_name(&self) -> Result<Option<String>> {
@@ -528,63 +517,6 @@ impl Multiplexer for KittyBackend {
         let names: HashSet<String> = scoped_panes.iter().map(|p| p.tab_title.clone()).collect();
 
         Ok(names)
-    }
-
-    fn filter_active_windows(&self, windows: &[String]) -> Result<Vec<String>> {
-        let all_current = self.get_all_window_names()?;
-
-        Ok(windows
-            .iter()
-            .filter(|w| all_current.contains(*w))
-            .cloned()
-            .collect())
-    }
-
-    fn find_last_window_with_prefix(&self, _prefix: &str) -> Result<Option<String>> {
-        // Kitty doesn't support tab insertion ordering via CLI
-        // Return None - new tabs will appear at end
-        Ok(None)
-    }
-
-    fn find_last_window_with_base_handle(
-        &self,
-        _prefix: &str,
-        _base_handle: &str,
-    ) -> Result<Option<String>> {
-        // Kitty doesn't support tab insertion ordering via CLI
-        Ok(None)
-    }
-
-    fn wait_until_windows_closed(&self, full_window_names: &[String]) -> Result<()> {
-        if full_window_names.is_empty() {
-            return Ok(());
-        }
-
-        let targets: HashSet<String> = full_window_names.iter().cloned().collect();
-
-        if targets.len() == 1 {
-            println!("Waiting for window '{}' to close...", full_window_names[0]);
-        } else {
-            println!("Waiting for {} windows to close...", targets.len());
-        }
-
-        loop {
-            if !self.is_running()? {
-                return Ok(());
-            }
-
-            let current_windows = self.get_all_window_names()?;
-
-            let any_exists = targets
-                .iter()
-                .any(|target| current_windows.contains(target));
-
-            if !any_exists {
-                return Ok(());
-            }
-
-            thread::sleep(Duration::from_millis(500));
-        }
     }
 
     // === Pane Management ===
@@ -629,62 +561,25 @@ impl Multiplexer for KittyBackend {
             .run_and_capture_stdout()
             .ok()?;
 
-        // get-text returns all visible content; take last N lines
-        let all_lines: Vec<&str> = output.lines().collect();
-        let start = all_lines.len().saturating_sub(lines as usize);
-        Some(all_lines[start..].join("\n"))
+        Some(util::tail_lines(&output, lines))
     }
 
     // === Text I/O ===
 
-    fn send_keys(&self, pane_id: &str, command: &str) -> Result<()> {
-        // Send the command text
+    fn send_text_fragment(&self, pane_id: &str, text: &str) -> Result<()> {
         self.kitten_cmd()
-            .args(&["send-text", "--match", &format!("id:{}", pane_id), command])
+            .args(&["send-text", "--match", &format!("id:{}", pane_id), text])
             .run()
-            .context("Failed to send text to pane")?;
+            .context("Failed to send text to pane")
+            .map(|_| ())
+    }
 
-        // Send Enter key
+    fn send_enter(&self, pane_id: &str) -> Result<()> {
         self.kitten_cmd()
             .args(&["send-text", "--match", &format!("id:{}", pane_id), "\r"])
             .run()
-            .context("Failed to send Enter key to pane")?;
-
-        Ok(())
-    }
-
-    fn send_keys_to_agent(&self, pane_id: &str, command: &str, agent: Option<&str>) -> Result<()> {
-        if agent::resolve_profile(agent).needs_bang_delay() && command.starts_with('!') {
-            // Send ! first
-            self.kitten_cmd()
-                .args(&["send-text", "--match", &format!("id:{}", pane_id), "!"])
-                .run()
-                .context("Failed to send ! to pane")?;
-
-            // Small delay to let Claude register the !
-            thread::sleep(Duration::from_millis(50));
-
-            // Send the rest of the command
-            self.kitten_cmd()
-                .args(&[
-                    "send-text",
-                    "--match",
-                    &format!("id:{}", pane_id),
-                    &command[1..],
-                ])
-                .run()
-                .context("Failed to send keys to pane")?;
-
-            // Send Enter
-            self.kitten_cmd()
-                .args(&["send-text", "--match", &format!("id:{}", pane_id), "\r"])
-                .run()
-                .context("Failed to send Enter key to pane")?;
-
-            Ok(())
-        } else {
-            self.send_keys(pane_id, command)
-        }
+            .context("Failed to send Enter key to pane")
+            .map(|_| ())
     }
 
     fn send_key(&self, pane_id: &str, key: &str) -> Result<()> {
@@ -713,7 +608,7 @@ impl Multiplexer for KittyBackend {
         Ok(())
     }
 
-    fn paste_multiline(&self, pane_id: &str, content: &str) -> Result<()> {
+    fn paste_text(&self, pane_id: &str, content: &str) -> Result<()> {
         // Use bracketed paste mode
         self.kitten_cmd()
             .args(&[
@@ -726,28 +621,7 @@ impl Multiplexer for KittyBackend {
             .run()
             .context("Failed to paste content to pane")?;
 
-        // Small delay to let the application process the bracketed paste before sending Enter
-        thread::sleep(Duration::from_millis(100));
-
-        // Send Enter to submit
-        self.kitten_cmd()
-            .args(&["send-text", "--match", &format!("id:{}", pane_id), "\r"])
-            .run()
-            .context("Failed to send Enter after paste")?;
-
         Ok(())
-    }
-
-    // === Shell ===
-
-    fn get_default_shell(&self) -> Result<String> {
-        // Kitty doesn't have a config query CLI
-        // Use $SHELL or fall back to /bin/bash
-        std::env::var("SHELL").or_else(|_| Ok("/bin/bash".to_string()))
-    }
-
-    fn create_handshake(&self) -> Result<Box<dyn PaneHandshake>> {
-        Ok(Box::new(UnixPipeHandshake::new()?))
     }
 
     // === Status ===
@@ -824,6 +698,13 @@ impl Multiplexer for KittyBackend {
         std::env::var("KITTY_LISTEN_ON").unwrap_or_else(|_| "default".to_string())
     }
 
+    fn resolve_instance_id(&self) -> Result<String> {
+        std::env::var("KITTY_LISTEN_ON")
+            .ok()
+            .filter(|instance| !instance.trim().is_empty())
+            .ok_or_else(|| anyhow!("KITTY_LISTEN_ON is required to resolve the Kitty instance"))
+    }
+
     fn get_live_pane_info(&self, pane_id: &str) -> Result<Option<LivePaneInfo>> {
         // Parse pane ID, returning None if it's not a valid number
         let pane_id_num: u64 = match pane_id.parse() {
@@ -835,46 +716,15 @@ impl Multiplexer for KittyBackend {
         let pane = panes.into_iter().find(|p| p.window_id == pane_id_num);
 
         match pane {
-            Some(p) => Ok(Some(LivePaneInfo {
-                pid: Some(p.foreground_pid.unwrap_or(p.pid)),
-                current_command: p.foreground_command.or_else(|| Some("unknown".to_string())),
-                working_dir: p.cwd,
-                title: if p.title.is_empty() {
-                    None
-                } else {
-                    Some(p.title)
-                },
-                session: Some(format!("os-window-{}", p.os_window_id)),
-                window: Some(p.tab_title),
-            })),
+            Some(p) => Ok(Some(Self::live_pane_snapshot(p).into_pair().1)),
             None => Ok(None),
         }
     }
 
     fn get_all_live_pane_info(&self) -> Result<HashMap<String, LivePaneInfo>> {
-        let mut result = HashMap::new();
-
-        for p in self.list_panes()? {
-            let pane_id = p.window_id.to_string();
-
-            result.insert(
-                pane_id,
-                LivePaneInfo {
-                    pid: Some(p.foreground_pid.unwrap_or(p.pid)),
-                    current_command: p.foreground_command.or_else(|| Some("unknown".to_string())),
-                    working_dir: p.cwd,
-                    title: if p.title.is_empty() {
-                        None
-                    } else {
-                        Some(p.title)
-                    },
-                    session: Some(format!("os-window-{}", p.os_window_id)),
-                    window: Some(p.tab_title),
-                },
-            );
-        }
-
-        Ok(result)
+        Ok(util::live_pane_map(
+            self.list_panes()?.into_iter().map(Self::live_pane_snapshot),
+        ))
     }
 
     fn split_pane(
@@ -905,5 +755,64 @@ mod tests {
     fn test_kitty_backend_name() {
         let backend = KittyBackend::new();
         assert_eq!(backend.name(), "kitty");
+    }
+
+    #[test]
+    fn split_pane_args_target_pane_and_apply_percentage_bias() {
+        let args = KittyBackend::split_pane_args(
+            "42",
+            SplitDirection::Horizontal,
+            Path::new("/tmp/worktree"),
+            Some(67),
+            Some("printf 'hello world'"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            args,
+            [
+                "launch",
+                "--location",
+                "vsplit",
+                "--match",
+                "id:42",
+                "--next-to",
+                "id:42",
+                "--cwd",
+                "/tmp/worktree",
+                "--bias",
+                "67",
+                "sh",
+                "-c",
+                "printf 'hello world'",
+            ]
+        );
+    }
+
+    #[test]
+    fn split_pane_args_omit_bias_and_command_when_unspecified() {
+        let args = KittyBackend::split_pane_args(
+            "7",
+            SplitDirection::Vertical,
+            Path::new("/workspace"),
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(
+            args,
+            [
+                "launch",
+                "--location",
+                "hsplit",
+                "--match",
+                "id:7",
+                "--next-to",
+                "id:7",
+                "--cwd",
+                "/workspace",
+            ]
+        );
     }
 }

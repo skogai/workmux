@@ -75,6 +75,8 @@ pub fn run(dry_run: bool) -> Result<()> {
             target_window_name: None,
             target_session_name: None,
             window_session_name: None,
+            window_token: None,
+            primary_window: true,
             resume_mode: crate::multiplexer::types::ResumeMode::Continue,
         };
 
@@ -85,7 +87,15 @@ pub fn run(dry_run: bool) -> Result<()> {
             "resurrect:exec opening worktree"
         );
 
-        match workflow::open(&candidate.handle, &context, options, false, None, None) {
+        match workflow::open(
+            &candidate.handle,
+            &context,
+            options,
+            false,
+            None,
+            None,
+            candidate.agent.as_deref(),
+        ) {
             Ok(result) => {
                 info!(
                     handle = candidate.handle,

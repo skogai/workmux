@@ -2,48 +2,20 @@
 
 use ratatui::{
     Frame,
-    layout::{Constraint, Rect},
+    layout::Constraint,
     style::{Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, Cell, Clear, Paragraph, Row, Table},
+    widgets::{Cell, Paragraph, Row, Table},
 };
 
-use super::super::app::{App, DashboardTab, ViewMode};
+use super::super::app::{App, RowContextKind};
 use super::super::keymap::{Context, help_rows};
+use super::popup::{centered_rect, popup_block, render_popup};
+use super::theme::ThemePalette;
 
 /// Determine the current keymap context for help display.
 fn get_help_context(app: &App) -> Context {
-    match &app.view_mode {
-        ViewMode::Dashboard => match app.active_tab {
-            DashboardTab::Agents => {
-                if app.filter_active {
-                    Context::DashboardFilter
-                } else if app.input_mode {
-                    Context::DashboardInput
-                } else {
-                    Context::DashboardNormal
-                }
-            }
-            DashboardTab::Worktrees => {
-                if app.worktree_filter_active {
-                    Context::WorktreeFilter
-                } else {
-                    Context::WorktreeNormal
-                }
-            }
-        },
-        ViewMode::Diff(diff) => {
-            if diff.patch_mode {
-                if diff.comment_input.is_some() {
-                    Context::Comment
-                } else {
-                    Context::Patch
-                }
-            } else {
-                Context::DiffNormal
-            }
-        }
-    }
+    app.keymap_context()
 }
 
 /// Get the title for the help overlay based on context.
@@ -62,22 +34,8 @@ fn context_title(ctx: Context) -> &'static str {
 /// Render the kill confirmation popup.
 pub fn render_confirm_kill(f: &mut Frame, app: &App) {
     let palette = &app.palette;
-
-    let height = 3;
-    let width = 34;
-
-    let area = f.area();
-    let popup_area = Rect {
-        x: area.width.saturating_sub(width) / 2,
-        y: area.height.saturating_sub(height) / 2,
-        width: width.min(area.width),
-        height: height.min(area.height),
-    };
-
-    let block = Block::bordered()
-        .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(palette.help_border));
-
+    let area = centered_rect(f.area(), 34, 3);
+    let block = popup_block(None, palette);
     let text = Line::from(vec![
         Span::styled(" Kill working agent? ", Style::default().fg(palette.text)),
         Span::styled(
@@ -95,11 +53,8 @@ pub fn render_confirm_kill(f: &mut Frame, app: &App) {
         ),
         Span::styled("o", Style::default().fg(palette.dimmed)),
     ]);
-
     let paragraph = Paragraph::new(text).block(block);
-
-    f.render_widget(Clear, popup_area);
-    f.render_widget(paragraph, popup_area);
+    render_popup(f, area, paragraph);
 }
 
 /// Render the remove worktree confirmation modal.
@@ -108,16 +63,6 @@ pub fn render_confirm_remove(f: &mut Frame, app: &App) {
         return;
     };
     let palette = &app.palette;
-
-    let bold = |s: &str| {
-        Span::styled(
-            s.to_string(),
-            Style::default()
-                .fg(palette.text)
-                .add_modifier(Modifier::BOLD),
-        )
-    };
-    let dim = |s: &str| Span::styled(s.to_string(), Style::default().fg(palette.dimmed));
 
     // Build content lines
     let mut lines: Vec<Line> = Vec::new();
@@ -160,51 +105,33 @@ pub fn render_confirm_remove(f: &mut Frame, app: &App) {
     lines.push(Line::from(""));
 
     // Action line (context-dependent)
+    let branch_label = if plan.keep_branch {
+        " delete branch"
+    } else {
+        " keep branch"
+    };
     let action_line = if plan.is_dirty && !plan.force_armed {
         // Dirty: must press f to arm force
-        Line::from(vec![
-            Span::raw(" "),
-            bold("f"),
-            dim(" force  "),
-            bold("n"),
-            dim(" cancel  "),
-            bold("k"),
-            if plan.keep_branch {
-                dim(" delete branch")
-            } else {
-                dim(" keep branch")
-            },
-        ])
+        render_modal_footer_row(
+            palette,
+            &[("f", " force  "), ("n", " cancel  "), ("k", branch_label)],
+        )
     } else if plan.is_dirty && plan.force_armed {
         // Dirty + force armed: y now available
-        Line::from(vec![
-            Span::raw(" "),
-            bold("y"),
-            dim(" confirm force  "),
-            bold("n"),
-            dim(" cancel  "),
-            bold("k"),
-            if plan.keep_branch {
-                dim(" delete branch")
-            } else {
-                dim(" keep branch")
-            },
-        ])
+        render_modal_footer_row(
+            palette,
+            &[
+                ("y", " confirm force  "),
+                ("n", " cancel  "),
+                ("k", branch_label),
+            ],
+        )
     } else {
         // Clean or unmerged: y available
-        Line::from(vec![
-            Span::raw(" "),
-            bold("y"),
-            dim(" remove  "),
-            bold("n"),
-            dim(" cancel  "),
-            bold("k"),
-            if plan.keep_branch {
-                dim(" delete branch")
-            } else {
-                dim(" keep branch")
-            },
-        ])
+        render_modal_footer_row(
+            palette,
+            &[("y", " remove  "), ("n", " cancel  "), ("k", branch_label)],
+        )
     };
     lines.push(action_line);
 
@@ -212,22 +139,10 @@ pub fn render_confirm_remove(f: &mut Frame, app: &App) {
     let height = lines.len() as u16 + 2; // +2 for borders
     let width = 44;
 
-    let area = f.area();
-    let popup_area = Rect {
-        x: area.width.saturating_sub(width) / 2,
-        y: area.height.saturating_sub(height) / 2,
-        width: width.min(area.width),
-        height: height.min(area.height),
-    };
-
-    let block = Block::bordered()
-        .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(palette.help_border));
-
+    let area = centered_rect(f.area(), width, height);
+    let block = popup_block(None, palette);
     let paragraph = Paragraph::new(Text::from(lines)).block(block);
-
-    f.render_widget(Clear, popup_area);
-    f.render_widget(paragraph, popup_area);
+    render_popup(f, area, paragraph);
 }
 
 /// Render the help overlay.
@@ -241,36 +156,14 @@ pub fn render_help(f: &mut Frame, app: &App) {
     let height = row_count + 5; // +5 for borders, padding, and empty line at top
     let width = 44;
 
-    // Center the popup
-    let area = f.area();
-    let popup_area = Rect {
-        x: area.width.saturating_sub(width) / 2,
-        y: area.height.saturating_sub(height) / 2,
-        width: width.min(area.width),
-        height: height.min(area.height),
-    };
-
     let palette = &app.palette;
 
     // Create styled block with rounded corners
-    let block = Block::bordered()
-        .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(palette.help_border))
-        .title(Line::from(vec![
-            Span::styled(" ", Style::default()),
-            Span::styled(
-                title,
-                Style::default()
-                    .fg(palette.header)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" ", Style::default()),
-        ]))
-        .title_bottom(Line::from(vec![
-            Span::styled(" ", Style::default()),
-            Span::styled("any key", Style::default().fg(palette.dimmed)),
-            Span::styled(" to close ", Style::default().fg(palette.help_muted)),
-        ]));
+    let block = popup_block(Some(title), palette).title_bottom(Line::from(vec![
+        Span::styled(" ", Style::default()),
+        Span::styled("any key", Style::default().fg(palette.dimmed)),
+        Span::styled(" to close ", Style::default().fg(palette.help_muted)),
+    ]));
 
     // Build styled rows with empty line at top for padding
     let mut rows: Vec<Row> = vec![Row::new(vec![Cell::from(""), Cell::from("")])];
@@ -296,8 +189,7 @@ pub fn render_help(f: &mut Frame, app: &App) {
         .block(block)
         .column_spacing(0);
 
-    f.render_widget(Clear, popup_area);
-    f.render_widget(table, popup_area);
+    render_popup(f, centered_rect(f.area(), width, height), table);
 }
 
 /// Render the sweep progress overlay.
@@ -328,31 +220,10 @@ pub fn render_sweep_progress(f: &mut Frame, app: &App) {
     let height = lines.len() as u16 + 2;
     let content_width = lines.iter().map(|l| l.width()).max().unwrap_or(30);
     let width = (content_width as u16 + 4).max(36);
-    let area = f.area();
-    let popup_area = Rect {
-        x: area.width.saturating_sub(width) / 2,
-        y: area.height.saturating_sub(height) / 2,
-        width: width.min(area.width),
-        height: height.min(area.height),
-    };
-
-    let block = Block::bordered()
-        .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(palette.help_border))
-        .title(Line::from(vec![
-            Span::styled(" ", Style::default()),
-            Span::styled(
-                "Sweep",
-                Style::default()
-                    .fg(palette.header)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" ", Style::default()),
-        ]));
-
+    let area = centered_rect(f.area(), width, height);
+    let block = popup_block(Some("Sweep"), palette);
     let paragraph = Paragraph::new(Text::from(lines)).block(block);
-    f.render_widget(Clear, popup_area);
-    f.render_widget(paragraph, popup_area);
+    render_popup(f, area, paragraph);
 }
 
 /// Render the sweep cleanup modal.
@@ -362,54 +233,20 @@ pub fn render_sweep(f: &mut Frame, app: &App) {
     };
     let palette = &app.palette;
 
-    let bold = |s: &str| {
-        Span::styled(
-            s.to_string(),
-            Style::default()
-                .fg(palette.text)
-                .add_modifier(Modifier::BOLD),
-        )
-    };
-    let dim = |s: &str| Span::styled(s.to_string(), Style::default().fg(palette.dimmed));
-
     // Empty state
     if sweep.candidates.is_empty() {
         let lines = vec![
             Line::from(""),
-            Line::from(vec![Span::styled(
-                " No merged or gone worktrees found.",
-                Style::default().fg(palette.dimmed),
-            )]),
+            render_empty_state(" No merged or gone worktrees found.", palette),
             Line::from(""),
         ];
 
         let height = lines.len() as u16 + 2;
         let width = 38;
-        let area = f.area();
-        let popup_area = Rect {
-            x: area.width.saturating_sub(width) / 2,
-            y: area.height.saturating_sub(height) / 2,
-            width: width.min(area.width),
-            height: height.min(area.height),
-        };
-
-        let block = Block::bordered()
-            .border_type(ratatui::widgets::BorderType::Rounded)
-            .border_style(Style::default().fg(palette.help_border))
-            .title(Line::from(vec![
-                Span::styled(" ", Style::default()),
-                Span::styled(
-                    "Sweep",
-                    Style::default()
-                        .fg(palette.header)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" ", Style::default()),
-            ]));
-
+        let area = centered_rect(f.area(), width, height);
+        let block = popup_block(Some("Sweep"), palette);
         let paragraph = Paragraph::new(Text::from(lines)).block(block);
-        f.render_widget(Clear, popup_area);
-        f.render_widget(paragraph, popup_area);
+        render_popup(f, area, paragraph);
         return;
     }
 
@@ -427,11 +264,14 @@ pub fn render_sweep(f: &mut Frame, app: &App) {
             // Dirty: greyed out, not selectable
             lines.push(Line::from(vec![
                 Span::styled(cursor, cursor_style),
-                dim(&format!(
-                    "[ ] {} ({}, dirty)",
-                    candidate.handle,
-                    candidate.reason.label()
-                )),
+                render_modal_dim_text(
+                    palette,
+                    &format!(
+                        "[ ] {} ({}, dirty)",
+                        candidate.handle,
+                        candidate.reason.label()
+                    ),
+                ),
             ]));
         } else {
             let checkbox = if candidate.selected { "[x]" } else { "[ ]" };
@@ -439,7 +279,7 @@ pub fn render_sweep(f: &mut Frame, app: &App) {
             lines.push(Line::from(vec![
                 Span::styled(cursor, cursor_style),
                 Span::styled(format!("{} {} ", checkbox, candidate.handle), style),
-                dim(&format!("({})", candidate.reason.label())),
+                render_modal_dim_text(palette, &format!("({})", candidate.reason.label())),
             ]));
         }
     }
@@ -452,16 +292,15 @@ pub fn render_sweep(f: &mut Frame, app: &App) {
     } else {
         " remove".to_string()
     };
-    lines.push(Line::from(vec![
-        Span::raw(" "),
-        bold("Space"),
-        dim(" toggle  "),
-        bold("Enter"),
-        dim(&remove_label),
-        dim("  "),
-        bold("Esc"),
-        dim(" cancel"),
-    ]));
+    lines.push(render_modal_footer_row(
+        palette,
+        &[
+            ("Space", " toggle  "),
+            ("Enter", &remove_label),
+            ("", "  "),
+            ("Esc", " cancel"),
+        ],
+    ));
 
     // Calculate dimensions
     let height = lines.len() as u16 + 2; // +2 for borders
@@ -476,32 +315,80 @@ pub fn render_sweep(f: &mut Frame, app: &App) {
         .unwrap_or(30);
     let width = (content_width as u16 + 4).max(44); // +4 for border+padding
 
-    let area = f.area();
-    let popup_area = Rect {
-        x: area.width.saturating_sub(width) / 2,
-        y: area.height.saturating_sub(height) / 2,
-        width: width.min(area.width),
-        height: height.min(area.height),
-    };
-
-    let block = Block::bordered()
-        .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(palette.help_border))
-        .title(Line::from(vec![
-            Span::styled(" ", Style::default()),
-            Span::styled(
-                "Sweep",
-                Style::default()
-                    .fg(palette.header)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" ", Style::default()),
-        ]));
-
+    let area = centered_rect(f.area(), width, height);
+    let block = popup_block(Some("Sweep"), palette);
     let paragraph = Paragraph::new(Text::from(lines)).block(block);
+    render_popup(f, area, paragraph);
+}
 
-    f.render_widget(Clear, popup_area);
-    f.render_widget(paragraph, popup_area);
+/// Render the filter input line showing "/text_" pattern.
+fn render_filter_line(filter: &str, palette: &ThemePalette) -> Line<'static> {
+    if filter.is_empty() {
+        Line::from(vec![
+            Span::styled(" /", Style::default().fg(palette.dimmed)),
+            Span::styled("_", Style::default().fg(palette.dimmed)),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(" /", Style::default().fg(palette.dimmed)),
+            Span::styled(filter.to_string(), Style::default().fg(palette.text)),
+            Span::styled("_", Style::default().fg(palette.text)),
+        ])
+    }
+}
+
+/// Render the "No matching X" empty state line.
+fn render_empty_state(text: &str, palette: &ThemePalette) -> Line<'static> {
+    Line::from(vec![Span::styled(
+        text.to_string(),
+        Style::default().fg(palette.dimmed),
+    )])
+}
+
+fn render_modal_key_text(palette: &ThemePalette, text: &str) -> Span<'static> {
+    Span::styled(
+        text.to_string(),
+        Style::default()
+            .fg(palette.text)
+            .add_modifier(Modifier::BOLD),
+    )
+}
+
+fn render_modal_dim_text(palette: &ThemePalette, text: &str) -> Span<'static> {
+    Span::styled(text.to_string(), Style::default().fg(palette.dimmed))
+}
+
+fn render_modal_footer_row(palette: &ThemePalette, pairs: &[(&str, &str)]) -> Line<'static> {
+    let mut spans = Vec::with_capacity(1 + pairs.len() * 2);
+    spans.push(Span::raw(" "));
+
+    for (key, label) in pairs {
+        if !key.is_empty() {
+            spans.push(render_modal_key_text(palette, key));
+        }
+        spans.push(render_modal_dim_text(palette, label));
+    }
+
+    Line::from(spans)
+}
+
+fn append_blank_lines(lines: &mut Vec<Line>, count: usize) {
+    for _ in 0..count {
+        lines.push(Line::from(""));
+    }
+}
+
+/// Compute a visible window of items around the cursor for scrolling.
+fn scroll_window(cursor: usize, total: usize, max_visible: usize) -> (usize, usize) {
+    let start = if total <= max_visible || cursor < max_visible / 2 {
+        0
+    } else if cursor + max_visible / 2 >= total {
+        total.saturating_sub(max_visible)
+    } else {
+        cursor - max_visible / 2
+    };
+    let end = (start + max_visible).min(total);
+    (start, end)
 }
 
 /// Render the base branch picker modal.
@@ -510,16 +397,6 @@ pub fn render_base_picker(f: &mut Frame, app: &App) {
         return;
     };
     let palette = &app.palette;
-
-    let bold = |s: &str| {
-        Span::styled(
-            s.to_string(),
-            Style::default()
-                .fg(palette.text)
-                .add_modifier(Modifier::BOLD),
-        )
-    };
-    let dim = |s: &str| Span::styled(s.to_string(), Style::default().fg(palette.dimmed));
 
     let filtered = picker.filtered();
 
@@ -538,42 +415,16 @@ pub fn render_base_picker(f: &mut Frame, app: &App) {
 
     let mut lines: Vec<Line> = Vec::new();
 
-    // Filter input line (always present to keep layout stable)
-    if picker.filter.is_empty() {
-        lines.push(Line::from(vec![
-            Span::styled(" /", Style::default().fg(palette.dimmed)),
-            Span::styled("_", Style::default().fg(palette.dimmed)),
-        ]));
-    } else {
-        lines.push(Line::from(vec![
-            Span::styled(" /", Style::default().fg(palette.dimmed)),
-            Span::styled(picker.filter.clone(), Style::default().fg(palette.text)),
-            Span::styled("_", Style::default().fg(palette.text)),
-        ]));
-    }
+    lines.push(render_filter_line(&picker.filter, palette));
 
     lines.push(Line::from(""));
 
     if filtered.is_empty() {
-        lines.push(Line::from(vec![Span::styled(
-            " No matching branches.",
-            Style::default().fg(palette.dimmed),
-        )]));
+        lines.push(render_empty_state(" No matching branches.", palette));
         // Fill remaining slots so height stays fixed
-        for _ in 1..max_visible {
-            lines.push(Line::from(""));
-        }
+        append_blank_lines(&mut lines, max_visible.saturating_sub(1));
     } else {
-        // Compute a window of items around the cursor
-        let total = filtered.len();
-        let start = if total <= max_visible || picker.cursor < max_visible / 2 {
-            0
-        } else if picker.cursor + max_visible / 2 >= total {
-            total.saturating_sub(max_visible)
-        } else {
-            picker.cursor - max_visible / 2
-        };
-        let end = (start + max_visible).min(total);
+        let (start, end) = scroll_window(picker.cursor, filtered.len(), max_visible);
 
         for (fi, &idx) in filtered.iter().enumerate().take(end).skip(start) {
             let branch = &picker.branches[idx];
@@ -594,47 +445,26 @@ pub fn render_base_picker(f: &mut Frame, app: &App) {
         }
 
         // Fill remaining slots so height stays fixed
-        for _ in (end - start)..max_visible {
-            lines.push(Line::from(""));
-        }
+        append_blank_lines(
+            &mut lines,
+            max_visible.saturating_sub(end.saturating_sub(start)),
+        );
     }
 
     lines.push(Line::from(""));
 
     // Footer
-    lines.push(Line::from(vec![
-        Span::raw(" "),
-        bold("Enter"),
-        dim(" set base  "),
-        bold("Esc"),
-        dim(" cancel"),
-    ]));
+    lines.push(render_modal_footer_row(
+        palette,
+        &[("Enter", " set base  "), ("Esc", " cancel")],
+    ));
 
-    let popup_area = Rect {
-        x: area.width.saturating_sub(width) / 2,
-        y: area.height.saturating_sub(height) / 2,
-        width: width.min(area.width),
-        height: height.min(area.height),
-    };
+    let popup_area = centered_rect(f.area(), width, height);
 
-    let block = Block::bordered()
-        .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(palette.help_border))
-        .title(Line::from(vec![
-            Span::styled(" ", Style::default()),
-            Span::styled(
-                "Set Base Branch",
-                Style::default()
-                    .fg(palette.header)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" ", Style::default()),
-        ]));
-
+    let block = popup_block(Some("Set Base Branch"), palette);
     let paragraph = Paragraph::new(Text::from(lines)).block(block);
 
-    f.render_widget(Clear, popup_area);
-    f.render_widget(paragraph, popup_area);
+    render_popup(f, popup_area, paragraph);
 }
 
 /// Render the project picker modal.
@@ -644,36 +474,19 @@ pub fn render_project_picker(f: &mut Frame, app: &App) {
     };
     let palette = &app.palette;
 
-    let bold = |s: &str| {
-        Span::styled(
-            s.to_string(),
-            Style::default()
-                .fg(palette.text)
-                .add_modifier(Modifier::BOLD),
-        )
-    };
-    let dim = |s: &str| Span::styled(s.to_string(), Style::default().fg(palette.dimmed));
-
     let filtered = picker.filtered();
 
     let mut lines: Vec<Line> = Vec::new();
 
     // Filter input line (shown when typing)
     if !picker.filter.is_empty() {
-        lines.push(Line::from(vec![
-            Span::styled(" /", Style::default().fg(palette.dimmed)),
-            Span::styled(picker.filter.clone(), Style::default().fg(palette.text)),
-            Span::styled("_", Style::default().fg(palette.text)),
-        ]));
+        lines.push(render_filter_line(&picker.filter, palette));
     }
 
     lines.push(Line::from(""));
 
     if filtered.is_empty() {
-        lines.push(Line::from(vec![Span::styled(
-            " No matching projects.",
-            Style::default().fg(palette.dimmed),
-        )]));
+        lines.push(render_empty_state(" No matching projects.", palette));
     } else {
         for (fi, &idx) in filtered.iter().enumerate() {
             let project = &picker.projects[idx];
@@ -700,13 +513,10 @@ pub fn render_project_picker(f: &mut Frame, app: &App) {
     lines.push(Line::from(""));
 
     // Footer
-    lines.push(Line::from(vec![
-        Span::raw(" "),
-        bold("Enter"),
-        dim(" switch  "),
-        bold("Esc"),
-        dim(" cancel"),
-    ]));
+    lines.push(render_modal_footer_row(
+        palette,
+        &[("Enter", " switch  "), ("Esc", " cancel")],
+    ));
 
     // Calculate dimensions
     let height = lines.len() as u16 + 2;
@@ -718,32 +528,48 @@ pub fn render_project_picker(f: &mut Frame, app: &App) {
         .unwrap_or(20);
     let width = (content_width as u16 + 4).clamp(36, 60);
 
-    let area = f.area();
-    let popup_area = Rect {
-        x: area.width.saturating_sub(width) / 2,
-        y: area.height.saturating_sub(height) / 2,
-        width: width.min(area.width),
-        height: height.min(area.height),
-    };
-
-    let block = Block::bordered()
-        .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(palette.help_border))
-        .title(Line::from(vec![
-            Span::styled(" ", Style::default()),
-            Span::styled(
-                "Switch Project",
-                Style::default()
-                    .fg(palette.header)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" ", Style::default()),
-        ]));
-
+    let area = centered_rect(f.area(), width, height);
+    let block = popup_block(Some("Switch Project"), palette);
     let paragraph = Paragraph::new(Text::from(lines)).block(block);
 
-    f.render_widget(Clear, popup_area);
-    f.render_widget(paragraph, popup_area);
+    render_popup(f, area, paragraph);
+}
+
+/// Render row actions at the pointer position.
+pub fn render_row_context(f: &mut Frame, app: &App) {
+    let Some(menu) = &app.pending_row_context else {
+        return;
+    };
+    let area = menu.area(f.area());
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let lines = menu
+        .commands
+        .iter()
+        .enumerate()
+        .map(|(index, command)| {
+            let selected = index == menu.cursor;
+            let label_style = if selected {
+                Style::default().fg(app.palette.accent)
+            } else {
+                Style::default().fg(app.palette.text)
+            };
+            let prefix = if selected { "> " } else { "  " };
+            let used = 2 + command.label.len() + command.key_hint.len();
+            let padding = inner_width.saturating_sub(used);
+            Line::from(vec![
+                Span::styled(prefix, label_style),
+                Span::styled(command.label, label_style),
+                Span::raw(" ".repeat(padding)),
+                Span::styled(command.key_hint, Style::default().fg(app.palette.dimmed)),
+            ])
+        })
+        .collect::<Vec<_>>();
+    let title = match menu.kind {
+        RowContextKind::Agent => "Agent actions",
+        RowContextKind::Worktree => "Worktree actions",
+    };
+    let paragraph = Paragraph::new(Text::from(lines)).block(popup_block(Some(title), &app.palette));
+    render_popup(f, area, paragraph);
 }
 
 /// Render the command palette modal.
@@ -752,16 +578,6 @@ pub fn render_command_palette(f: &mut Frame, app: &App) {
         return;
     };
     let palette_ref = &app.palette;
-
-    let bold = |s: &str| {
-        Span::styled(
-            s.to_string(),
-            Style::default()
-                .fg(palette_ref.text)
-                .add_modifier(Modifier::BOLD),
-        )
-    };
-    let dim = |s: &str| Span::styled(s.to_string(), Style::default().fg(palette_ref.dimmed));
 
     let filtered = palette.filtered();
 
@@ -779,44 +595,16 @@ pub fn render_command_palette(f: &mut Frame, app: &App) {
 
     let mut lines: Vec<Line> = Vec::new();
 
-    // Filter input line
-    if palette.filter.is_empty() {
-        lines.push(Line::from(vec![
-            Span::styled(" /", Style::default().fg(palette_ref.dimmed)),
-            Span::styled("_", Style::default().fg(palette_ref.dimmed)),
-        ]));
-    } else {
-        lines.push(Line::from(vec![
-            Span::styled(" /", Style::default().fg(palette_ref.dimmed)),
-            Span::styled(
-                palette.filter.clone(),
-                Style::default().fg(palette_ref.text),
-            ),
-            Span::styled("_", Style::default().fg(palette_ref.text)),
-        ]));
-    }
+    lines.push(render_filter_line(&palette.filter, palette_ref));
 
     lines.push(Line::from(""));
 
     if filtered.is_empty() {
-        lines.push(Line::from(vec![Span::styled(
-            " No matching commands.",
-            Style::default().fg(palette_ref.dimmed),
-        )]));
-        for _ in 1..max_visible {
-            lines.push(Line::from(""));
-        }
+        lines.push(render_empty_state(" No matching commands.", palette_ref));
+        append_blank_lines(&mut lines, max_visible.saturating_sub(1));
     } else {
-        // Compute a window of items around the cursor
         let total = filtered.len();
-        let start = if total <= max_visible || palette.cursor < max_visible / 2 {
-            0
-        } else if palette.cursor + max_visible / 2 >= total {
-            total.saturating_sub(max_visible)
-        } else {
-            palette.cursor - max_visible / 2
-        };
-        let end = (start + max_visible).min(total);
+        let (start, end) = scroll_window(palette.cursor, total, max_visible);
 
         for (fi, &idx) in filtered.iter().enumerate().take(end).skip(start) {
             let cmd = &palette.commands[idx];
@@ -850,48 +638,26 @@ pub fn render_command_palette(f: &mut Frame, app: &App) {
             lines.push(Line::from(spans));
         }
 
-        // Fill remaining slots so height stays fixed
-        for _ in (end - start)..max_visible {
-            lines.push(Line::from(""));
-        }
+        append_blank_lines(
+            &mut lines,
+            max_visible.saturating_sub(end.saturating_sub(start)),
+        );
     }
 
     lines.push(Line::from(""));
 
     // Footer
-    lines.push(Line::from(vec![
-        Span::raw(" "),
-        bold("Enter"),
-        dim(" run  "),
-        bold("Esc"),
-        dim(" cancel"),
-    ]));
+    lines.push(render_modal_footer_row(
+        palette_ref,
+        &[("Enter", " run  "), ("Esc", " cancel")],
+    ));
 
-    let popup_area = Rect {
-        x: area.width.saturating_sub(popup_width) / 2,
-        y: area.height.saturating_sub(popup_height) / 2,
-        width: popup_width,
-        height: popup_height,
-    };
+    let popup_area = centered_rect(f.area(), popup_width, popup_height);
 
-    let block = Block::bordered()
-        .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(palette_ref.help_border))
-        .title(Line::from(vec![
-            Span::styled(" ", Style::default()),
-            Span::styled(
-                "Command Palette",
-                Style::default()
-                    .fg(palette_ref.header)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" ", Style::default()),
-        ]));
-
+    let block = popup_block(Some("Command Palette"), palette_ref);
     let paragraph = Paragraph::new(Text::from(lines)).block(block);
 
-    f.render_widget(Clear, popup_area);
-    f.render_widget(paragraph, popup_area);
+    render_popup(f, popup_area, paragraph);
 }
 
 /// Render the add-worktree modal.
@@ -902,16 +668,6 @@ pub fn render_add_worktree(f: &mut Frame, app: &App) {
         return;
     };
     let palette = &app.palette;
-
-    let bold = |s: &str| {
-        Span::styled(
-            s.to_string(),
-            Style::default()
-                .fg(palette.text)
-                .add_modifier(Modifier::BOLD),
-        )
-    };
-    let dim = |s: &str| Span::styled(s.to_string(), Style::default().fg(palette.dimmed));
 
     let is_pr_mode = state.mode == AddWorktreeMode::Pr;
 
@@ -928,18 +684,7 @@ pub fn render_add_worktree(f: &mut Frame, app: &App) {
     let mut lines: Vec<Line> = Vec::new();
 
     // Filter input line
-    if state.filter.is_empty() {
-        lines.push(Line::from(vec![
-            Span::styled(" /", Style::default().fg(palette.dimmed)),
-            Span::styled("_", Style::default().fg(palette.dimmed)),
-        ]));
-    } else {
-        lines.push(Line::from(vec![
-            Span::styled(" /", Style::default().fg(palette.dimmed)),
-            Span::styled(state.filter.clone(), Style::default().fg(palette.text)),
-            Span::styled("_", Style::default().fg(palette.text)),
-        ]));
-    }
+    lines.push(render_filter_line(&state.filter, palette));
 
     lines.push(Line::from(""));
 
@@ -951,9 +696,7 @@ pub fn render_add_worktree(f: &mut Frame, app: &App) {
                     " Loading PRs...",
                     Style::default().fg(palette.dimmed),
                 )]));
-                for _ in 1..max_visible {
-                    lines.push(Line::from(""));
-                }
+                append_blank_lines(&mut lines, max_visible.saturating_sub(1));
             }
             Some(PrListState::Loaded { prs, .. }) => {
                 let filtered = state.filtered_prs();
@@ -966,19 +709,10 @@ pub fn render_add_worktree(f: &mut Frame, app: &App) {
                         },
                         Style::default().fg(palette.dimmed),
                     )]));
-                    for _ in 1..max_visible {
-                        lines.push(Line::from(""));
-                    }
+                    append_blank_lines(&mut lines, max_visible.saturating_sub(1));
                 } else {
                     let total = filtered.len();
-                    let start = if total <= max_visible || state.cursor < max_visible / 2 {
-                        0
-                    } else if state.cursor + max_visible / 2 >= total {
-                        total.saturating_sub(max_visible)
-                    } else {
-                        state.cursor - max_visible / 2
-                    };
-                    let end = (start + max_visible).min(total);
+                    let (start, end) = scroll_window(state.cursor, total, max_visible);
 
                     for (fi, &idx) in filtered.iter().enumerate().take(end).skip(start) {
                         let pr = &prs[idx];
@@ -1000,15 +734,16 @@ pub fn render_add_worktree(f: &mut Frame, app: &App) {
                             Span::styled(pr.title.clone(), title_style),
                         ];
                         if pr.is_draft {
-                            spans.push(dim(" [draft]"));
+                            spans.push(render_modal_dim_text(palette, " [draft]"));
                         }
 
                         lines.push(Line::from(spans));
                     }
 
-                    for _ in (end - start)..max_visible {
-                        lines.push(Line::from(""));
-                    }
+                    append_blank_lines(
+                        &mut lines,
+                        max_visible.saturating_sub(end.saturating_sub(start)),
+                    );
                 }
             }
             Some(PrListState::Error { message }) => {
@@ -1016,14 +751,10 @@ pub fn render_add_worktree(f: &mut Frame, app: &App) {
                     format!(" {}", message),
                     Style::default().fg(palette.danger),
                 )]));
-                for _ in 1..max_visible {
-                    lines.push(Line::from(""));
-                }
+                append_blank_lines(&mut lines, max_visible.saturating_sub(1));
             }
             None => {
-                for _ in 0..max_visible {
-                    lines.push(Line::from(""));
-                }
+                append_blank_lines(&mut lines, max_visible);
             }
         }
     } else {
@@ -1059,13 +790,9 @@ pub fn render_add_worktree(f: &mut Frame, app: &App) {
                 " Type to search or create...",
                 Style::default().fg(palette.dimmed),
             )]));
-            for _ in 1..max_visible {
-                lines.push(Line::from(""));
-            }
+            append_blank_lines(&mut lines, max_visible.saturating_sub(1));
         } else if filtered.is_empty() {
-            for _ in 0..max_visible {
-                lines.push(Line::from(""));
-            }
+            append_blank_lines(&mut lines, max_visible);
         } else {
             let has_create_row = !state.filter.trim().is_empty();
             let branch_cursor = if has_create_row {
@@ -1076,14 +803,7 @@ pub fn render_add_worktree(f: &mut Frame, app: &App) {
 
             let total = filtered.len();
             let effective_cursor = branch_cursor.unwrap_or(0);
-            let start = if total <= max_visible || effective_cursor < max_visible / 2 {
-                0
-            } else if effective_cursor + max_visible / 2 >= total {
-                total.saturating_sub(max_visible)
-            } else {
-                effective_cursor - max_visible / 2
-            };
-            let end = (start + max_visible).min(total);
+            let (start, end) = scroll_window(effective_cursor, total, max_visible);
 
             for (fi, &idx) in filtered.iter().enumerate().take(end).skip(start) {
                 let branch = &state.branches[idx];
@@ -1104,15 +824,16 @@ pub fn render_add_worktree(f: &mut Frame, app: &App) {
                     Span::styled(branch.clone(), branch_style),
                 ];
                 if is_occupied {
-                    spans.push(dim(" (in use)"));
+                    spans.push(render_modal_dim_text(palette, " (in use)"));
                 }
 
                 lines.push(Line::from(spans));
             }
 
-            for _ in (end - start)..max_visible {
-                lines.push(Line::from(""));
-            }
+            append_blank_lines(
+                &mut lines,
+                max_visible.saturating_sub(end.saturating_sub(start)),
+            );
         }
     }
 
@@ -1151,36 +872,28 @@ pub fn render_add_worktree(f: &mut Frame, app: &App) {
 
     // Footer (mode-dependent)
     if is_pr_mode {
-        lines.push(Line::from(vec![
-            Span::raw(" "),
-            bold("Enter"),
-            dim(" checkout  "),
-            bold("^p"),
-            dim(" branches  "),
-            bold("Esc"),
-            dim(" cancel"),
-        ]));
+        lines.push(render_modal_footer_row(
+            palette,
+            &[
+                ("Enter", " checkout  "),
+                ("^p", " branches  "),
+                ("Esc", " cancel"),
+            ],
+        ));
     } else {
-        lines.push(Line::from(vec![
-            Span::raw(" "),
-            bold("Enter"),
-            dim(" select  "),
-            bold("^b"),
-            dim(" base  "),
-            bold("^p"),
-            dim(" PRs  "),
-            bold("Esc"),
-            dim(" cancel"),
-        ]));
+        lines.push(render_modal_footer_row(
+            palette,
+            &[
+                ("Enter", " select  "),
+                ("^b", " base  "),
+                ("^p", " PRs  "),
+                ("Esc", " cancel"),
+            ],
+        ));
     }
     lines.push(Line::from(""));
 
-    let popup_area = Rect {
-        x: area.width.saturating_sub(width) / 2,
-        y: area.height.saturating_sub(height) / 2,
-        width: width.min(area.width),
-        height: height.min(area.height),
-    };
+    let popup_area = centered_rect(f.area(), width, height);
 
     // Title and bottom border
     let title_text = if is_pr_mode {
@@ -1189,19 +902,7 @@ pub fn render_add_worktree(f: &mut Frame, app: &App) {
         "Add Worktree"
     };
 
-    let mut block = Block::bordered()
-        .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(palette.help_border))
-        .title(Line::from(vec![
-            Span::styled(" ", Style::default()),
-            Span::styled(
-                title_text,
-                Style::default()
-                    .fg(palette.header)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" ", Style::default()),
-        ]));
+    let mut block = popup_block(Some(title_text), palette);
 
     // Show base branch on bottom border only in branch mode
     if !is_pr_mode {
@@ -1228,6 +929,5 @@ pub fn render_add_worktree(f: &mut Frame, app: &App) {
 
     let paragraph = Paragraph::new(Text::from(lines)).block(block);
 
-    f.render_widget(Clear, popup_area);
-    f.render_widget(paragraph, popup_area);
+    render_popup(f, popup_area, paragraph);
 }

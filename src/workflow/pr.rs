@@ -5,6 +5,53 @@
 
 use crate::{git, github, spinner};
 use anyhow::{Context, Result, anyhow};
+use std::str::FromStr;
+
+const PR_URL_PREFIX: &str = "https://";
+const PR_REFERENCE_ERROR: &str = "expected a pull request number or a full GitHub pull request URL, including GitHub Enterprise, like https://github.example.com/owner/repo/pull/123";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PrReference {
+    number: u32,
+}
+
+impl PrReference {
+    pub fn number(self) -> u32 {
+        self.number
+    }
+}
+
+impl FromStr for PrReference {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        let number = if let Ok(number) = value.parse() {
+            number
+        } else {
+            let url = value
+                .strip_prefix(PR_URL_PREFIX)
+                .ok_or_else(|| PR_REFERENCE_ERROR.to_string())?;
+            let url = url.strip_suffix('/').unwrap_or(url);
+            let mut segments = url.split('/');
+            let (Some(host), Some(owner), Some(repository), Some("pull"), Some(number), None) = (
+                segments.next(),
+                segments.next(),
+                segments.next(),
+                segments.next(),
+                segments.next(),
+                segments.next(),
+            ) else {
+                return Err(PR_REFERENCE_ERROR.to_string());
+            };
+            if host.is_empty() || owner.is_empty() || repository.is_empty() {
+                return Err(PR_REFERENCE_ERROR.to_string());
+            }
+            number.parse().map_err(|_| PR_REFERENCE_ERROR.to_string())?
+        };
+
+        Ok(Self { number })
+    }
+}
 
 /// Abstraction for git operations used in remote detection
 trait RemoteDetectionContext {
@@ -111,6 +158,40 @@ pub fn resolve_pr_ref(
     })
 }
 
+pub fn resolve_pr_ref_dry_run(
+    pr_number: u32,
+    custom_branch_name: Option<&str>,
+) -> Result<PrCheckoutResult> {
+    let pr_details = spinner::with_spinner(&format!("Fetching PR #{}", pr_number), || {
+        github::get_pr_details(pr_number)
+    })
+    .with_context(|| format!("Failed to fetch details for PR #{}", pr_number))?;
+    println!("PR #{}: {}", pr_number, pr_details.title);
+    println!("Author: {}", pr_details.author.login);
+    println!("Branch: {}", pr_details.head_ref_name);
+
+    let current_repo_owner =
+        git::get_repo_owner().context("Failed to determine repository owner from origin remote")?;
+    let is_fork = pr_details.is_fork(&current_repo_owner);
+    let fork_owner = &pr_details.head_repository_owner.login;
+    let remote_name = if is_fork {
+        git::resolve_fork_remote_name(fork_owner)?
+    } else {
+        "origin".to_string()
+    };
+    let local_branch = custom_branch_name.map(String::from).unwrap_or_else(|| {
+        if is_fork {
+            fork_local_branch_name(fork_owner, &pr_details.head_ref_name)
+        } else {
+            pr_details.head_ref_name.clone()
+        }
+    });
+    Ok(PrCheckoutResult {
+        local_branch,
+        remote_branch: format!("{}/{}", remote_name, pr_details.head_ref_name),
+    })
+}
+
 /// Result of resolving a fork branch.
 pub struct ForkBranchResult {
     pub remote_ref: String,
@@ -160,6 +241,43 @@ pub fn detect_remote_branch(
     base: Option<&str>,
 ) -> Result<(Option<String>, String)> {
     detect_remote_branch_internal(branch_name, base, &RealRemoteDetectionContext)
+}
+
+pub fn detect_remote_branch_dry_run(
+    branch_name: &str,
+    base: Option<&str>,
+) -> Result<(Option<String>, String)> {
+    if let Some(fork_spec) = git::parse_fork_branch_spec(branch_name) {
+        if base.is_some() {
+            return Err(anyhow!(
+                "Cannot use --base with 'owner:branch' syntax. The branch '{}' from '{}' will be used as the base.",
+                fork_spec.branch,
+                fork_spec.owner
+            ));
+        }
+        let remote = git::resolve_fork_remote_name(&fork_spec.owner)?;
+        return Ok((
+            Some(format!("{}/{}", remote, fork_spec.branch)),
+            fork_local_branch_name(&fork_spec.owner, &fork_spec.branch),
+        ));
+    }
+
+    let remotes = git::list_remotes().context("Failed to list git remotes")?;
+    if remotes
+        .iter()
+        .any(|remote| branch_name.starts_with(&format!("{}/", remote)))
+    {
+        if base.is_some() {
+            return Err(anyhow!(
+                "Cannot use --base with a remote branch reference. The remote branch '{}' will be used as the base.",
+                branch_name
+            ));
+        }
+        let spec = git::parse_remote_branch_spec(branch_name)
+            .context("Invalid remote branch format. Use <remote>/<branch>")?;
+        return Ok((Some(branch_name.to_string()), spec.branch));
+    }
+    Ok((None, branch_name.to_string()))
 }
 
 /// Internal logic using the context trait for testability.
@@ -249,6 +367,38 @@ fn detect_remote_branch_internal(
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn parses_numeric_pr_reference() {
+        assert_eq!(PrReference::from_str("190").unwrap().number(), 190);
+    }
+
+    #[test]
+    fn parses_github_pr_url() {
+        for value in [
+            "https://github.com/raine/workmux/pull/190",
+            "https://github.com/raine/workmux/pull/190/",
+            "https://github.example.com/owner/repo/pull/190",
+        ] {
+            assert_eq!(PrReference::from_str(value).unwrap().number(), 190);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_pr_references() {
+        for value in [
+            "not-a-pr",
+            "http://github.com/raine/workmux/pull/190",
+            "https://github.com/raine/workmux/issues/190",
+            "https://github.com/raine/workmux/pull/not-a-number",
+            "https://github.com/raine/workmux/pull/190/files",
+        ] {
+            assert_eq!(
+                PrReference::from_str(value).unwrap_err().to_string(),
+                PR_REFERENCE_ERROR
+            );
+        }
+    }
 
     /// Mock context for testing without actual git operations
     struct MockContext {

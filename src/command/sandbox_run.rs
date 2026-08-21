@@ -12,6 +12,7 @@ use tracing::{debug, info, warn};
 use std::collections::HashSet;
 
 use crate::config::{Config, SandboxBackend};
+use crate::frozen_config::FrozenConfigGuard;
 use crate::multiplexer;
 use crate::sandbox::build_docker_run_args;
 use crate::sandbox::ensure_sandbox_config_dirs;
@@ -68,16 +69,17 @@ pub fn run(worktree: PathBuf, worktree_root: Option<PathBuf>, command: Vec<Strin
         bail!("No command specified. Usage: workmux sandbox run <worktree> -- <command...>");
     }
 
-    let config = Config::load(None)?;
     let worktree = worktree.canonicalize().unwrap_or_else(|_| worktree.clone());
+    let (config, location) = Config::load_with_location_from(&worktree, None)?;
+    let frozen_config = FrozenConfigGuard::capture(&config, location.as_ref(), &worktree)?;
 
     match config.sandbox.backend() {
-        SandboxBackend::Lima => run_lima(&config, &worktree, &command),
+        SandboxBackend::Lima => run_lima(&config, frozen_config.path(), &worktree, &command),
         SandboxBackend::Container => {
             let wt_root = worktree_root
                 .map(|p| p.canonicalize().unwrap_or(p))
                 .unwrap_or_else(|| worktree.clone());
-            run_container(&config, &worktree, &wt_root, &command)
+            run_container(&config, frozen_config.path(), &worktree, &wt_root, &command)
         }
     }
 }
@@ -85,6 +87,8 @@ pub fn run(worktree: PathBuf, worktree_root: Option<PathBuf>, command: Vec<Strin
 /// Start RPC server and return (server, port, token, context).
 /// Shared setup between Lima and Container backends.
 fn start_rpc(
+    config: &Config,
+    frozen_config_path: &Path,
     worktree: &Path,
     allowed_commands: HashSet<String>,
     detected_toolchain: toolchain::DetectedToolchain,
@@ -102,6 +106,8 @@ fn start_rpc(
         pane_id,
         worktree_path: worktree.to_path_buf(),
         mux,
+        config: Arc::new(config.clone()),
+        frozen_config_path: frozen_config_path.to_path_buf(),
         token: rpc_token.clone(),
         allowed_commands,
         detected_toolchain,
@@ -111,17 +117,22 @@ fn start_rpc(
     Ok((rpc_server, rpc_port, rpc_token, ctx))
 }
 
-/// Extract git `user.name` and `user.email` from the host's git config and
-/// return `GIT_CONFIG_*` environment variable pairs to inject into the sandbox.
+/// Build command-scope Git configuration for a sandbox guest.
 ///
-/// Runs `git config user.name` and `git config user.email` from `worktree_dir`
-/// to respect all config scopes (system, global, conditional includes).
-/// Returns an empty vec if neither value is configured (graceful no-op).
-fn git_user_config_envs(worktree_dir: &Path) -> Vec<(String, String)> {
-    let mut entries = Vec::new();
+/// The worktree is marked safe for runtimes whose mount ownership differs from
+/// the guest UID. Host user identity is copied so guest commits retain the
+/// configured author name and email.
+pub(super) fn git_user_config_envs(worktree_dir: &Path) -> Vec<(String, String)> {
+    let mut entries = vec![(
+        "safe.directory".to_string(),
+        worktree_dir.to_string_lossy().into_owned(),
+    )];
 
     for key in &["user.name", "user.email"] {
-        if let Ok(output) = Command::new("git")
+        let Ok(mut command) = crate::git::unattended_git(Some(worktree_dir)) else {
+            continue;
+        };
+        if let Ok(output) = command
             .args(["config", key])
             .current_dir(worktree_dir)
             .output()
@@ -134,10 +145,6 @@ fn git_user_config_envs(worktree_dir: &Path) -> Vec<(String, String)> {
         }
     }
 
-    if entries.is_empty() {
-        return Vec::new();
-    }
-
     let mut envs = Vec::with_capacity(1 + entries.len() * 2);
     envs.push(("GIT_CONFIG_COUNT".into(), entries.len().to_string()));
     for (i, (key, val)) in entries.iter().enumerate() {
@@ -147,7 +154,17 @@ fn git_user_config_envs(worktree_dir: &Path) -> Vec<(String, String)> {
     envs
 }
 
-fn run_lima(config: &Config, worktree: &Path, command: &[String]) -> Result<i32> {
+#[cfg(test)]
+fn clear_ambient_git_env(command: &mut Command) {
+    crate::git::clear_ambient_git_env(command);
+}
+
+fn run_lima(
+    config: &Config,
+    frozen_config_path: &Path,
+    worktree: &Path,
+    command: &[String],
+) -> Result<i32> {
     info!(worktree = %worktree.display(), "sandbox supervisor starting (lima)");
 
     // Ensure Lima VM is running
@@ -186,6 +203,8 @@ fn run_lima(config: &Config, worktree: &Path, command: &[String]) -> Result<i32>
     info!(commands = ?host_commands, "created host-exec shims");
 
     let (rpc_server, rpc_port, rpc_token, ctx) = start_rpc(
+        config,
+        frozen_config_path,
         worktree,
         allowed_commands,
         detected.clone(),
@@ -257,6 +276,7 @@ fn run_lima(config: &Config, worktree: &Path, command: &[String]) -> Result<i32>
 
 fn run_container(
     config: &Config,
+    frozen_config_path: &Path,
     pane_cwd: &Path,
     worktree_root: &Path,
     command: &[String],
@@ -321,6 +341,8 @@ fn run_container(
     };
 
     let (rpc_server, rpc_port, rpc_token, ctx) = start_rpc(
+        config,
+        frozen_config_path,
         pane_cwd,
         allowed_commands,
         detected.clone(),
@@ -345,6 +367,7 @@ fn run_container(
     // Compute RPC host BEFORE matching on runtime (SandboxRuntime is not Copy)
     let rpc_host = config.sandbox.resolved_rpc_host();
     let runtime = config.sandbox.runtime();
+    crate::sandbox::validate_git_metadata_boundary(runtime)?;
     let runtime_bin = runtime.binary_name();
 
     // Generate container name from worktree directory name so cleanup can find it.
@@ -377,19 +400,11 @@ fn run_container(
     ];
 
     if let Some((proxy_port, ref proxy_token, _)) = proxy {
-        let proxy_url = format!("http://workmux:{}@{}:{}", proxy_token, rpc_host, proxy_port);
-        let no_proxy = format!("localhost,127.0.0.1,{}", rpc_host);
-
-        owned_envs.push(("HTTPS_PROXY".into(), proxy_url.clone()));
-        owned_envs.push(("HTTP_PROXY".into(), proxy_url.clone()));
-        owned_envs.push(("https_proxy".into(), proxy_url.clone()));
-        owned_envs.push(("http_proxy".into(), proxy_url));
-        owned_envs.push(("NO_PROXY".into(), no_proxy.clone()));
-        owned_envs.push(("no_proxy".into(), no_proxy));
-        // Pass hostname (not IP literal) so the init script can resolve ALL
-        // IPs and whitelist them all in iptables.
-        owned_envs.push(("WM_PROXY_HOST".into(), rpc_host.clone()));
-        owned_envs.push(("WM_PROXY_PORT".into(), proxy_port.to_string()));
+        owned_envs.extend(crate::sandbox::proxy_env_vars(
+            &rpc_host,
+            proxy_port,
+            proxy_token,
+        ));
     }
 
     // Inject host git user config (user.name, user.email) for commits
@@ -525,17 +540,22 @@ mod tests {
     /// Create a temp directory with a git repo and local user config.
     fn git_repo_with_user(name: &str, email: &str) -> tempfile::TempDir {
         let tmp = tempfile::tempdir().unwrap();
-        Command::new("git")
-            .args(["init"])
+        let mut init = Command::new("git");
+        clear_ambient_git_env(&mut init);
+        init.args(["init"])
             .current_dir(tmp.path())
             .output()
             .unwrap();
-        Command::new("git")
+        let mut set_name = Command::new("git");
+        clear_ambient_git_env(&mut set_name);
+        set_name
             .args(["config", "user.name", name])
             .current_dir(tmp.path())
             .output()
             .unwrap();
-        Command::new("git")
+        let mut set_email = Command::new("git");
+        clear_ambient_git_env(&mut set_email);
+        set_email
             .args(["config", "user.email", email])
             .current_dir(tmp.path())
             .output()
@@ -548,14 +568,25 @@ mod tests {
         let tmp = git_repo_with_user("Test User", "test@example.com");
         let envs = git_user_config_envs(tmp.path());
 
-        assert_eq!(envs.len(), 5); // COUNT + 2*(KEY + VALUE)
-        assert_eq!(envs[0], ("GIT_CONFIG_COUNT".into(), "2".into()));
-        assert_eq!(envs[1], ("GIT_CONFIG_KEY_0".into(), "user.name".into()));
-        assert_eq!(envs[2], ("GIT_CONFIG_VALUE_0".into(), "Test User".into()));
-        assert_eq!(envs[3], ("GIT_CONFIG_KEY_1".into(), "user.email".into()));
+        assert_eq!(envs.len(), 7);
+        assert_eq!(envs[0], ("GIT_CONFIG_COUNT".into(), "3".into()));
         assert_eq!(
-            envs[4],
-            ("GIT_CONFIG_VALUE_1".into(), "test@example.com".into())
+            envs[1],
+            ("GIT_CONFIG_KEY_0".into(), "safe.directory".into())
+        );
+        assert_eq!(
+            envs[2],
+            (
+                "GIT_CONFIG_VALUE_0".into(),
+                tmp.path().to_string_lossy().into_owned()
+            )
+        );
+        assert_eq!(envs[3], ("GIT_CONFIG_KEY_1".into(), "user.name".into()));
+        assert_eq!(envs[4], ("GIT_CONFIG_VALUE_1".into(), "Test User".into()));
+        assert_eq!(envs[5], ("GIT_CONFIG_KEY_2".into(), "user.email".into()));
+        assert_eq!(
+            envs[6],
+            ("GIT_CONFIG_VALUE_2".into(), "test@example.com".into())
         );
     }
 
@@ -595,7 +626,7 @@ mod tests {
 
         let name_val = envs
             .iter()
-            .find(|(k, _)| k == "GIT_CONFIG_VALUE_0")
+            .find(|(k, _)| k == "GIT_CONFIG_VALUE_1")
             .map(|(_, v)| v.as_str());
         assert_eq!(name_val, Some("John O'Brien"));
     }

@@ -5,12 +5,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::config::{SidebarPosition, StatusIcons};
+use crate::config::{SidebarPosition, SidebarSort, StatusIcons};
 use crate::git::GitStatus;
-use crate::github::PrSummary;
+use crate::github::{CheckSummary, PrSummary};
 use crate::multiplexer::{AgentPane, AgentStatus};
 
-use super::app::SidebarLayoutMode;
+use super::app::{SidebarFilterMode, SidebarLayoutMode};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PrPathEntry {
@@ -18,11 +18,19 @@ pub(crate) struct PrPathEntry {
     pub summary: PrSummary,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CheckPathEntry {
+    pub branch: String,
+    pub summary: CheckSummary,
+}
+
 /// A complete sidebar state snapshot, pushed from daemon to clients.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SidebarSnapshot {
     pub position: SidebarPosition,
     pub layout_mode: SidebarLayoutMode,
+    #[serde(default)]
+    pub filter_mode: SidebarFilterMode,
     pub active_windows: HashSet<(String, String)>,
     #[serde(default)]
     pub active_pane_ids: HashSet<String>,
@@ -35,6 +43,9 @@ pub struct SidebarSnapshot {
     /// PR summary per worktree path (computed by daemon background worker).
     #[serde(default)]
     pub pr_statuses: HashMap<PathBuf, PrSummary>,
+    /// GitHub check summary per worktree path (computed by daemon background worker).
+    #[serde(default)]
+    pub check_statuses: HashMap<PathBuf, CheckSummary>,
     /// Pane IDs of agents detected as interrupted (working but no pane output change).
     #[serde(default)]
     pub interrupted_pane_ids: HashSet<String>,
@@ -54,14 +65,18 @@ pub fn build_snapshot(
     mut agents: Vec<AgentPane>,
     tmux_statuses: &HashMap<String, Option<String>>,
     pane_window_ids: &HashMap<String, String>,
+    pane_window_indexes: &HashMap<String, u32>,
     active_windows: HashSet<(String, String)>,
     active_pane_ids: HashSet<String>,
     window_pane_counts: HashMap<String, usize>,
     position: SidebarPosition,
     layout_mode: SidebarLayoutMode,
+    filter_mode: SidebarFilterMode,
+    sort: SidebarSort,
     status_icons: &StatusIcons,
     git_statuses: HashMap<PathBuf, GitStatus>,
     pr_statuses: HashMap<PathBuf, PrPathEntry>,
+    check_statuses: HashMap<PathBuf, CheckPathEntry>,
     sleeping_pane_ids: &HashSet<String>,
 ) -> SidebarSnapshot {
     let done_icon = status_icons.done();
@@ -82,32 +97,46 @@ pub fn build_snapshot(
         }
     }
 
-    // Sort by recency
+    // Populate window_id and window_index from the tmux state lookup
+    // (before sorting: window sort reads the freshly stamped index)
+    for agent in &mut agents {
+        if let Some(wid) = pane_window_ids.get(&agent.pane_id) {
+            agent.window_id = wid.clone();
+        }
+        agent.window_index = pane_window_indexes.get(&agent.pane_id).copied();
+    }
+
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
 
-    agents.sort_by_cached_key(|a| {
-        let is_sleeping = sleeping_pane_ids.contains(&a.pane_id);
-        let elapsed = a
-            .status_ts
-            .map(|ts| now.saturating_sub(ts))
-            .unwrap_or(u64::MAX);
-        let pane_num: u64 = a
-            .pane_id
+    let pane_num = |a: &AgentPane| -> u64 {
+        a.pane_id
             .strip_prefix('%')
             .unwrap_or(&a.pane_id)
             .parse()
-            .unwrap_or(u64::MAX);
-        (is_sleeping, elapsed, pane_num)
-    });
+            .unwrap_or(u64::MAX)
+    };
 
-    // Populate window_id from the tmux state lookup
-    for agent in &mut agents {
-        if let Some(wid) = pane_window_ids.get(&agent.pane_id) {
-            agent.window_id = wid.clone();
-        }
+    match sort {
+        SidebarSort::Recency => agents.sort_by_cached_key(|a| {
+            let is_sleeping = sleeping_pane_ids.contains(&a.pane_id);
+            let elapsed = a
+                .status_ts
+                .map(|ts| now.saturating_sub(ts))
+                .unwrap_or(u64::MAX);
+            (is_sleeping, elapsed, pane_num(a))
+        }),
+        // Stable window order: session, then window index (unresolved last).
+        // Sleeping agents keep their place; stability is the point.
+        SidebarSort::Window => agents.sort_by_cached_key(|a| {
+            (
+                a.session.clone(),
+                a.window_index.map(u64::from).unwrap_or(u64::MAX),
+                pane_num(a),
+            )
+        }),
     }
 
     // Prune sleeping set to only include live agents
@@ -134,14 +163,28 @@ pub fn build_snapshot(
         })
         .collect();
 
+    let check_statuses = check_statuses
+        .into_iter()
+        .filter_map(|(path, entry)| {
+            let branch = git_statuses.get(&path)?.branch.as_deref()?;
+            if live_paths.contains(&path) && branch == entry.branch {
+                Some((path, entry.summary))
+            } else {
+                None
+            }
+        })
+        .collect();
+
     SidebarSnapshot {
         position,
         layout_mode,
+        filter_mode,
         active_windows,
         active_pane_ids,
         window_pane_counts,
         git_statuses,
         pr_statuses,
+        check_statuses,
         interrupted_pane_ids: HashSet::new(),
         sleeping_pane_ids: live_sleeping,
         agents,
@@ -159,6 +202,7 @@ mod tests {
             window_name: "w".to_string(),
             pane_id: "%1".to_string(),
             window_id: String::new(),
+            window_index: None,
             path: PathBuf::from(path),
             pane_title: None,
             status: None,
@@ -189,13 +233,33 @@ mod tests {
         }
     }
 
+    fn check_entry(branch: &str) -> CheckPathEntry {
+        CheckPathEntry {
+            branch: branch.to_string(),
+            summary: CheckSummary {
+                state: crate::github::CheckState::Success,
+                meta: None,
+            },
+        }
+    }
+
     fn build(
         agents: Vec<AgentPane>,
         git_statuses: HashMap<PathBuf, GitStatus>,
         pr_statuses: HashMap<PathBuf, PrPathEntry>,
     ) -> SidebarSnapshot {
+        build_with_checks(agents, git_statuses, pr_statuses, HashMap::new())
+    }
+
+    fn build_with_checks(
+        agents: Vec<AgentPane>,
+        git_statuses: HashMap<PathBuf, GitStatus>,
+        pr_statuses: HashMap<PathBuf, PrPathEntry>,
+        check_statuses: HashMap<PathBuf, CheckPathEntry>,
+    ) -> SidebarSnapshot {
         build_snapshot(
             agents,
+            &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
             HashSet::new(),
@@ -203,11 +267,80 @@ mod tests {
             HashMap::new(),
             SidebarPosition::Left,
             SidebarLayoutMode::default(),
+            SidebarFilterMode::default(),
+            SidebarSort::default(),
             &StatusIcons::default(),
             git_statuses,
             pr_statuses,
+            check_statuses,
             &HashSet::new(),
         )
+    }
+
+    #[test]
+    fn window_index_stamped_from_tmux_state() {
+        let agents = vec![agent("/repo")];
+        let indexes = HashMap::from([("%1".to_string(), 4u32)]);
+        let snapshot = build_snapshot(
+            agents,
+            &HashMap::new(),
+            &HashMap::new(),
+            &indexes,
+            HashSet::new(),
+            HashSet::new(),
+            HashMap::new(),
+            SidebarPosition::Left,
+            SidebarLayoutMode::default(),
+            SidebarFilterMode::default(),
+            SidebarSort::default(),
+            &StatusIcons::default(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            &HashSet::new(),
+        );
+        assert_eq!(snapshot.agents[0].window_index, Some(4));
+
+        // A pane missing from the lookup clears any stale index.
+        let mut stale = agent("/repo");
+        stale.window_index = Some(9);
+        let snapshot =
+            build_with_checks(vec![stale], HashMap::new(), HashMap::new(), HashMap::new());
+        assert_eq!(snapshot.agents[0].window_index, None);
+    }
+
+    #[test]
+    fn window_sort_orders_by_index_not_recency() {
+        let mut a = agent("/repo/a");
+        a.pane_id = "%1".to_string();
+        a.status_ts = Some(1); // oldest — recency sort would put it last
+        let mut b = agent("/repo/b");
+        b.pane_id = "%2".to_string();
+        b.status_ts = Some(999);
+        let mut c = agent("/repo/c");
+        c.pane_id = "%3".to_string();
+        c.status_ts = Some(500);
+        let indexes = HashMap::from([("%1".to_string(), 2u32), ("%2".to_string(), 7u32)]);
+        let snapshot = build_snapshot(
+            vec![b, c, a],
+            &HashMap::new(),
+            &HashMap::new(),
+            &indexes,
+            HashSet::new(),
+            HashSet::new(),
+            HashMap::new(),
+            SidebarPosition::Left,
+            SidebarLayoutMode::default(),
+            SidebarFilterMode::default(),
+            SidebarSort::Window,
+            &StatusIcons::default(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            &HashSet::new(),
+        );
+        let order: Vec<_> = snapshot.agents.iter().map(|a| a.pane_id.clone()).collect();
+        assert_eq!(order, vec!["%1", "%2", "%3"]); // idx 2, idx 7, unresolved
     }
 
     #[test]
@@ -226,6 +359,43 @@ mod tests {
         );
 
         assert!(!snapshot.pr_statuses.contains_key(&path));
+    }
+
+    #[test]
+    fn check_statuses_include_main_branch_paths() {
+        let path = PathBuf::from("/repo");
+        let git = GitStatus {
+            branch: Some("main".to_string()),
+            base_branch: "main".to_string(),
+            ..Default::default()
+        };
+
+        let snapshot = build_with_checks(
+            vec![agent("/repo")],
+            HashMap::from([(path.clone(), git)]),
+            HashMap::new(),
+            HashMap::from([(path.clone(), check_entry("main"))]),
+        );
+
+        assert!(snapshot.check_statuses.contains_key(&path));
+    }
+
+    #[test]
+    fn check_statuses_exclude_mismatched_branch() {
+        let path = PathBuf::from("/repo");
+        let git = GitStatus {
+            branch: Some("feature-b".to_string()),
+            ..Default::default()
+        };
+
+        let snapshot = build_with_checks(
+            vec![agent("/repo")],
+            HashMap::from([(path.clone(), git)]),
+            HashMap::new(),
+            HashMap::from([(path.clone(), check_entry("feature-a"))]),
+        );
+
+        assert!(!snapshot.check_statuses.contains_key(&path));
     }
 
     #[test]

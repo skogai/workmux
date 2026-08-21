@@ -1,11 +1,15 @@
 import json
 import os
 import re
+import time
 from pathlib import Path
 from typing import Dict, List
 
+import pytest
+
 from .conftest import (
     MuxEnvironment,
+    TmuxEnvironment,
     create_commit,
     get_window_name,
     get_worktree_path,
@@ -63,6 +67,39 @@ def parse_list_output(output: str) -> List[Dict[str, str]]:
     return results
 
 
+def install_fake_gh_pr_list_retry(env: MuxEnvironment, branch_name: str) -> None:
+    """Install a fake gh that fails check rollup queries and serves PR metadata."""
+    gh_path = env.fake_bin_dir / "gh"
+    pr_json = json.dumps(
+        [
+            {
+                "number": 77,
+                "title": "Keep PR metadata available",
+                "state": "OPEN",
+                "isDraft": False,
+                "headRefName": branch_name,
+                "url": "https://github.example.test/test/repo/pull/77",
+            }
+        ]
+    )
+    gh_path.write_text(
+        f"""#!/usr/bin/env python3
+import sys
+
+if sys.argv[1:3] == ["pr", "list"]:
+    if any("statusCheckRollup" in arg for arg in sys.argv):
+        print("upstream timed out while resolving statusCheckRollup", file=sys.stderr)
+        sys.exit(1)
+    print({pr_json!r})
+    sys.exit(0)
+
+print("unexpected gh command: " + " ".join(sys.argv[1:]), file=sys.stderr)
+sys.exit(1)
+"""
+    )
+    gh_path.chmod(0o755)
+
+
 def write_agent_state_file(env: MuxEnvironment, worktree_path: Path, status: str):
     """
     Creates a fake agent state file in XDG_STATE_HOME to simulate an active agent.
@@ -95,6 +132,52 @@ def write_agent_state_file(env: MuxEnvironment, worktree_path: Path, status: str
     state_file = state_dir / filename
     state_file.write_text(json.dumps(state))
     return state_file
+
+
+@pytest.mark.tmux_only
+def test_list_adopts_window_recreated_by_tmux_restore(
+    mux_server: TmuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    env = mux_server
+    branch_name = "restored-list"
+    window_name = get_window_name(branch_name)
+
+    write_workmux_config(mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, branch_name)
+    worktree_path = get_worktree_path(mux_repo_path, branch_name)
+    expected_token = env.run_command(
+        [
+            "git",
+            "config",
+            "--local",
+            "--get",
+            f"workmux.worktree.{branch_name}.window-token",
+        ],
+        cwd=mux_repo_path,
+    ).stdout.strip()
+    env.kill_window(window_name)
+    restored_id = env.tmux(
+        [
+            "new-window",
+            "-d",
+            "-n",
+            window_name,
+            "-c",
+            str(worktree_path),
+            "-P",
+            "-F",
+            "#{window_id}",
+        ]
+    ).stdout.strip()
+
+    output = run_workmux_list(env, workmux_exe_path, mux_repo_path)
+
+    restored_token = env.tmux(
+        ["display-message", "-p", "-t", restored_id, "#{@workmux_token}"]
+    ).stdout.strip()
+    assert restored_token == expected_token
+    row = next(row for row in parse_list_output(output) if row["BRANCH"] == branch_name)
+    assert row["MUX"] == "✓"
 
 
 def test_list_output_format(
@@ -133,7 +216,7 @@ def test_list_output_format(
     # Verify feature branch entry - shows as relative path
     feature_entry = next((r for r in parsed_output if r["BRANCH"] == branch_name), None)
     assert feature_entry is not None
-    assert feature_entry["AGE"] != ""  # age is populated (value depends on timing)
+    assert feature_entry["AGE"] != "-"
     assert feature_entry["AGENT"] == "-"
     assert feature_entry["MUX"] == "✓"
     assert feature_entry["UNMERGED"] == "-"
@@ -188,6 +271,26 @@ def test_list_with_active_worktree(
     expected_path = get_worktree_path(mux_repo_path, branch_name)
     expected_relative = os.path.relpath(expected_path, mux_repo_path)
     assert worktree_entry["PATH"] == expected_relative
+
+
+def test_list_pr_falls_back_without_status_check_rollup(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    """Verifies `list --pr` keeps PR metadata when check rollup fails."""
+    env = mux_server
+    branch_name = "feature-pr-fallback"
+    write_workmux_config(mux_repo_path)
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, branch_name)
+    install_fake_gh_pr_list_retry(env, branch_name)
+
+    output = run_workmux_list(env, workmux_exe_path, mux_repo_path, "--pr")
+    parsed_output = parse_list_output(output)
+
+    worktree_entry = next(
+        (r for r in parsed_output if r["BRANCH"] == branch_name), None
+    )
+    assert worktree_entry is not None
+    assert worktree_entry["PR"].startswith("#77")
 
 
 def test_list_with_unmerged_commits(
@@ -373,9 +476,11 @@ def test_list_json_output(
     env = mux_server
     branch_name = "feature-json"
     write_workmux_config(mux_repo_path)
+    creation_started_at = int(time.time())
     run_workmux_add(env, workmux_exe_path, mux_repo_path, branch_name)
 
     output = run_workmux_list(env, workmux_exe_path, mux_repo_path, "--json")
+    listed_at = int(time.time())
     data = json.loads(output)
 
     assert isinstance(data, list)
@@ -410,6 +515,9 @@ def test_list_json_output(
     assert feature_entry["has_uncommitted_changes"] is False
     assert feature_entry["is_open"] is True
     assert feature_entry["path"] == str(get_worktree_path(mux_repo_path, branch_name))
+    assert isinstance(feature_entry["created_at"], int)
+    assert feature_entry["created_at"] > 0
+    assert creation_started_at - 1 <= feature_entry["created_at"] <= listed_at + 1
 
 
 def test_list_json_empty(

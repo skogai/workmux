@@ -1,7 +1,7 @@
 //! Diff domain types and helper functions.
 
 use ratatui::text::Line;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::ansi::{parse_ansi_to_lines, strip_ansi_escapes};
 
@@ -60,9 +60,10 @@ impl DiffHunk {
             .iter()
             .enumerate()
             .filter(|(_, line)| {
-                let s = strip_ansi_escapes(line);
-                (s.starts_with('+') && !s.starts_with("+++"))
-                    || (s.starts_with('-') && !s.starts_with("---"))
+                matches!(
+                    classify_diff_line(line),
+                    DiffLineClass::Added | DiffLineClass::Removed
+                )
             })
             .map(|(i, _)| i)
             .collect();
@@ -129,15 +130,18 @@ impl DiffHunk {
         let mut current_new = base_new_start;
 
         for line in &all_lines[0..offset] {
-            let s = strip_ansi_escapes(line);
-            if s.starts_with('-') && !s.starts_with("---") {
-                current_old += 1;
-            } else if s.starts_with('+') && !s.starts_with("+++") {
-                current_new += 1;
-            } else {
-                // Context line
-                current_old += 1;
-                current_new += 1;
+            match classify_diff_line(line) {
+                DiffLineClass::Removed => {
+                    current_old += 1;
+                }
+                DiffLineClass::Added => {
+                    current_new += 1;
+                }
+                DiffLineClass::Context => {
+                    // Context line
+                    current_old += 1;
+                    current_new += 1;
+                }
             }
         }
 
@@ -148,16 +152,19 @@ impl DiffHunk {
         let mut removed = 0;
 
         for line in lines {
-            let s = strip_ansi_escapes(line);
-            if s.starts_with('-') && !s.starts_with("---") {
-                count_old += 1;
-                removed += 1;
-            } else if s.starts_with('+') && !s.starts_with("+++") {
-                count_new += 1;
-                added += 1;
-            } else {
-                count_old += 1;
-                count_new += 1;
+            match classify_diff_line(line) {
+                DiffLineClass::Removed => {
+                    count_old += 1;
+                    removed += 1;
+                }
+                DiffLineClass::Added => {
+                    count_new += 1;
+                    added += 1;
+                }
+                DiffLineClass::Context => {
+                    count_old += 1;
+                    count_new += 1;
+                }
             }
         }
 
@@ -263,6 +270,24 @@ impl DiffView {
     }
 }
 
+#[derive(Clone, Copy)]
+enum DiffLineClass {
+    Added,
+    Removed,
+    Context,
+}
+
+fn classify_diff_line(line: &str) -> DiffLineClass {
+    let stripped = strip_ansi_escapes(line);
+    if stripped.starts_with('+') && !stripped.starts_with("+++") {
+        DiffLineClass::Added
+    } else if stripped.starts_with('-') && !stripped.starts_with("---") {
+        DiffLineClass::Removed
+    } else {
+        DiffLineClass::Context
+    }
+}
+
 /// Parse "@@ -10,5 +12,7 @@" -> Some((10, 12))
 pub fn parse_hunk_header(header: &str) -> Option<(usize, usize)> {
     let stripped = strip_ansi_escapes(header);
@@ -293,11 +318,10 @@ pub fn count_hunk_stats(hunk_body: &str) -> (usize, usize) {
     let mut added = 0;
     let mut removed = 0;
     for line in hunk_body.lines() {
-        let stripped = strip_ansi_escapes(line);
-        if stripped.starts_with('+') && !stripped.starts_with("+++") {
-            added += 1;
-        } else if stripped.starts_with('-') && !stripped.starts_with("---") {
-            removed += 1;
+        match classify_diff_line(line) {
+            DiffLineClass::Added => added += 1,
+            DiffLineClass::Removed => removed += 1,
+            DiffLineClass::Context => {}
         }
     }
     (added, removed)
@@ -309,11 +333,10 @@ pub fn count_diff_stats(content: &[u8]) -> (usize, usize) {
     let mut added = 0;
     let mut removed = 0;
     for line in text.lines() {
-        let stripped = strip_ansi_escapes(line);
-        if stripped.starts_with('+') && !stripped.starts_with("+++") {
-            added += 1;
-        } else if stripped.starts_with('-') && !stripped.starts_with("---") {
-            removed += 1;
+        match classify_diff_line(line) {
+            DiffLineClass::Added => added += 1,
+            DiffLineClass::Removed => removed += 1,
+            DiffLineClass::Context => {}
         }
     }
     (added, removed)
@@ -389,6 +412,26 @@ pub fn parse_diff_into_hunks(raw_diff: &str) -> Vec<DiffHunk> {
     let mut current_filename = String::new();
     let mut current_hunk_lines: Vec<&str> = Vec::new();
     let mut in_hunk = false;
+    let finalize_hunk = |hunks: &mut Vec<DiffHunk>,
+                         current_file_header: &str,
+                         current_filename: &str,
+                         current_hunk_lines: &mut Vec<&str>| {
+        let hunk_body = current_hunk_lines.join("\n");
+        let (added, removed) = count_hunk_stats(&hunk_body);
+        let full_diff = format!("{}\n{}", current_file_header, hunk_body);
+        let rendered_content = render_through_delta(&full_diff);
+        let parsed_lines = parse_ansi_to_lines(&rendered_content);
+        hunks.push(DiffHunk {
+            file_header: current_file_header.to_string(),
+            hunk_body,
+            filename: current_filename.to_string(),
+            lines_added: added,
+            lines_removed: removed,
+            rendered_content,
+            parsed_lines,
+        });
+        current_hunk_lines.clear();
+    };
 
     for line in raw_diff.lines() {
         let stripped = strip_ansi_escapes(line);
@@ -396,21 +439,12 @@ pub fn parse_diff_into_hunks(raw_diff: &str) -> Vec<DiffHunk> {
         if stripped.starts_with("diff --git") {
             // Save previous hunk if any
             if in_hunk && !current_hunk_lines.is_empty() {
-                let hunk_body = current_hunk_lines.join("\n");
-                let (added, removed) = count_hunk_stats(&hunk_body);
-                let full_diff = format!("{}\n{}", current_file_header, hunk_body);
-                let rendered_content = render_through_delta(&full_diff);
-                let parsed_lines = parse_ansi_to_lines(&rendered_content);
-                hunks.push(DiffHunk {
-                    file_header: current_file_header.clone(),
-                    hunk_body,
-                    filename: current_filename.clone(),
-                    lines_added: added,
-                    lines_removed: removed,
-                    rendered_content,
-                    parsed_lines,
-                });
-                current_hunk_lines.clear();
+                finalize_hunk(
+                    &mut hunks,
+                    &current_file_header,
+                    &current_filename,
+                    &mut current_hunk_lines,
+                );
             }
 
             // Start new file
@@ -427,21 +461,12 @@ pub fn parse_diff_into_hunks(raw_diff: &str) -> Vec<DiffHunk> {
         } else if stripped.starts_with("@@") {
             // Save previous hunk if any
             if in_hunk && !current_hunk_lines.is_empty() {
-                let hunk_body = current_hunk_lines.join("\n");
-                let (added, removed) = count_hunk_stats(&hunk_body);
-                let full_diff = format!("{}\n{}", current_file_header, hunk_body);
-                let rendered_content = render_through_delta(&full_diff);
-                let parsed_lines = parse_ansi_to_lines(&rendered_content);
-                hunks.push(DiffHunk {
-                    file_header: current_file_header.clone(),
-                    hunk_body,
-                    filename: current_filename.clone(),
-                    lines_added: added,
-                    lines_removed: removed,
-                    rendered_content,
-                    parsed_lines,
-                });
-                current_hunk_lines.clear();
+                finalize_hunk(
+                    &mut hunks,
+                    &current_file_header,
+                    &current_filename,
+                    &mut current_hunk_lines,
+                );
             }
 
             // Start new hunk
@@ -459,20 +484,12 @@ pub fn parse_diff_into_hunks(raw_diff: &str) -> Vec<DiffHunk> {
 
     // Don't forget the last hunk
     if in_hunk && !current_hunk_lines.is_empty() {
-        let hunk_body = current_hunk_lines.join("\n");
-        let (added, removed) = count_hunk_stats(&hunk_body);
-        let full_diff = format!("{}\n{}", current_file_header, hunk_body);
-        let rendered_content = render_through_delta(&full_diff);
-        let parsed_lines = parse_ansi_to_lines(&rendered_content);
-        hunks.push(DiffHunk {
-            file_header: current_file_header,
-            hunk_body,
-            filename: current_filename,
-            lines_added: added,
-            lines_removed: removed,
-            rendered_content,
-            parsed_lines,
-        });
+        finalize_hunk(
+            &mut hunks,
+            &current_file_header,
+            &current_filename,
+            &mut current_hunk_lines,
+        );
     }
 
     hunks
@@ -504,7 +521,7 @@ pub fn extract_file_list(hunks: &[DiffHunk]) -> Vec<FileEntry> {
 
 /// Get file list using git diff --numstat --summary (single command for stats and status)
 pub fn get_file_list_numstat(
-    path: &PathBuf,
+    path: &Path,
     diff_arg: &str,
     include_untracked: bool,
 ) -> Vec<FileEntry> {
@@ -512,12 +529,16 @@ pub fn get_file_list_numstat(
 
     let mut file_map: HashMap<String, FileEntry> = HashMap::new();
 
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("-C")
-        .arg(path)
-        .arg("diff")
-        .arg("--numstat")
-        .arg("--summary");
+    let Ok(mut cmd) = crate::git::unattended_git(Some(path)) else {
+        return Vec::new();
+    };
+    cmd.args([
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--numstat",
+        "--summary",
+    ]);
     if !diff_arg.is_empty() {
         cmd.arg(diff_arg);
     }
@@ -575,9 +596,8 @@ pub fn get_file_list_numstat(
 
     // Include untracked files if requested (separate command required)
     if include_untracked
-        && let Ok(out) = std::process::Command::new("git")
-            .arg("-C")
-            .arg(path)
+        && let Ok(mut command) = crate::git::unattended_git(Some(path))
+        && let Ok(out) = command
             .args(["ls-files", "--others", "--exclude-standard"])
             .output()
     {
@@ -635,14 +655,15 @@ pub fn map_file_offsets(file_list: &mut [FileEntry], parsed_lines: &[Line]) {
 /// Get diff content, optionally piped through delta for syntax highlighting
 /// Returns (content, lines_added, lines_removed, hunks)
 pub fn get_diff_content(
-    path: &PathBuf,
+    path: &Path,
     diff_arg: &str,
     include_untracked: bool,
     parse_hunks: bool,
 ) -> Result<(String, usize, usize, Vec<DiffHunk>), String> {
     // Run git diff without color - delta will add syntax highlighting
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("-C").arg(path).arg("--no-pager").arg("diff");
+    let mut cmd =
+        crate::git::pinned_git(path).map_err(|e| format!("Cannot validate Git metadata: {e}"))?;
+    cmd.args(["diff", "--no-ext-diff", "--no-textconv"]);
 
     // Only add diff_arg if non-empty (empty = unstaged changes only)
     if !diff_arg.is_empty() {
@@ -714,11 +735,10 @@ pub fn get_diff_content(
 }
 
 /// Generate diff output for untracked files (new files not yet staged)
-pub fn get_untracked_files_diff(path: &PathBuf) -> Result<String, String> {
+pub fn get_untracked_files_diff(path: &Path) -> Result<String, String> {
     // Get list of untracked files
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(path)
+    let output = crate::git::pinned_git(path)
+        .map_err(|e| format!("Cannot validate Git metadata: {e}"))?
         .arg("ls-files")
         .arg("--others")
         .arg("--exclude-standard")
@@ -741,14 +761,18 @@ pub fn get_untracked_files_diff(path: &PathBuf) -> Result<String, String> {
         }
 
         // Use git diff --no-index to generate proper diff format for new files
-        let diff_output = std::process::Command::new("git")
-            .arg("-C")
-            .arg(path)
-            .arg("diff")
-            .arg("--no-index")
-            .arg("/dev/null")
-            .arg(file)
-            .output();
+        let diff_output = crate::git::pinned_git(path).and_then(|mut command| {
+            command
+                .args([
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-index",
+                    "/dev/null",
+                ])
+                .arg(file);
+            command.output().map_err(anyhow::Error::from)
+        });
 
         if let Ok(output) = diff_output {
             // git diff --no-index returns exit code 1 when files differ, which is expected

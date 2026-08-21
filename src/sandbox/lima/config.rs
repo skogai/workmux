@@ -54,7 +54,20 @@ sudo apt-get install -y --no-install-recommends nodejs
 # Install pi coding agent CLI to /usr/local (avoids sudo permission issues)
 sudo mkdir -p /usr/local/bin /usr/local/lib/node_modules
 npm config set prefix /usr/local
-npm install -g @mariozechner/pi-coding-agent
+npm install -g --ignore-scripts @earendil-works/pi-coding-agent
+"#
+        .to_string(),
+
+        "omp" => r#"# Install Python and Bun (required for oh-my-pi)
+sudo apt-get install -y --no-install-recommends python3 python3-pip python3-venv unzip
+export BUN_INSTALL="$HOME/.bun"
+curl -fsSL https://bun.sh/install | bash -s "bun-v1.3.14"
+export PATH="$BUN_INSTALL/bin:$PATH"
+sudo ln -sfn "$BUN_INSTALL/bin/bun" /usr/local/bin/bun
+
+# Install oh-my-pi CLI
+bun install -g @oh-my-pi/pi-coding-agent
+sudo ln -sfn "$BUN_INSTALL/bin/omp" /usr/local/bin/omp
 "#
         .to_string(),
 
@@ -257,6 +270,45 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    fn default_test_mounts() -> Vec<Mount> {
+        vec![Mount::rw(PathBuf::from("/tmp/test"))]
+    }
+
+    fn generate_test_yaml(sandbox_config: &SandboxConfig, agent: &str, with_nix: bool) -> String {
+        generate_lima_config(
+            "test-vm",
+            &default_test_mounts(),
+            sandbox_config,
+            agent,
+            with_nix,
+        )
+        .unwrap()
+    }
+
+    struct ParsedLimaConfig {
+        value: serde_yaml::Value,
+    }
+
+    impl ParsedLimaConfig {
+        fn parse(yaml: &str) -> Self {
+            Self {
+                value: serde_yaml::from_str(yaml).unwrap(),
+            }
+        }
+
+        fn provisions(&self) -> &serde_yaml::Sequence {
+            self.value["provision"].as_sequence().unwrap()
+        }
+
+        fn images(&self) -> &serde_yaml::Sequence {
+            self.value["images"].as_sequence().unwrap()
+        }
+
+        fn first_image(&self) -> &serde_yaml::Value {
+            &self.images()[0]
+        }
+    }
+
     #[test]
     fn test_generate_lima_config() {
         let mounts = vec![
@@ -285,10 +337,8 @@ mod tests {
 
     #[test]
     fn test_generate_lima_config_provision_scripts() {
-        let mounts = vec![Mount::rw(PathBuf::from("/tmp/test"))];
         let sandbox_config = SandboxConfig::default();
-        let yaml =
-            generate_lima_config("test-vm", &mounts, &sandbox_config, "claude", true).unwrap();
+        let yaml = generate_test_yaml(&sandbox_config, "claude", true);
 
         // System provision installs dependencies
         assert!(yaml.contains("mode: system"));
@@ -314,19 +364,15 @@ mod tests {
 
     #[test]
     fn test_generate_lima_config_default_provision_count() {
-        let mounts = vec![Mount::rw(PathBuf::from("/tmp/test"))];
         let sandbox_config = SandboxConfig::default();
-        let yaml =
-            generate_lima_config("test-vm", &mounts, &sandbox_config, "claude", true).unwrap();
-
-        let parsed: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
-        let provisions = parsed["provision"].as_sequence().unwrap();
+        let yaml = generate_test_yaml(&sandbox_config, "claude", true);
+        let parsed = ParsedLimaConfig::parse(&yaml);
+        let provisions = parsed.provisions();
         assert_eq!(provisions.len(), 2, "default should have 2 provision steps");
     }
 
     #[test]
     fn test_generate_lima_config_custom_provision() {
-        let mounts = vec![Mount::rw(PathBuf::from("/tmp/test"))];
         let sandbox_config = SandboxConfig {
             lima: crate::config::LimaConfig {
                 provision: Some("sudo apt-get install -y ripgrep\necho done".to_string()),
@@ -334,11 +380,9 @@ mod tests {
             },
             ..Default::default()
         };
-        let yaml =
-            generate_lima_config("test-vm", &mounts, &sandbox_config, "claude", true).unwrap();
-
-        let parsed: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
-        let provisions = parsed["provision"].as_sequence().unwrap();
+        let yaml = generate_test_yaml(&sandbox_config, "claude", true);
+        let parsed = ParsedLimaConfig::parse(&yaml);
+        let provisions = parsed.provisions();
         assert_eq!(
             provisions.len(),
             3,
@@ -354,17 +398,13 @@ mod tests {
 
     #[test]
     fn test_generate_lima_config_custom_image() {
-        let mounts = vec![Mount::rw(PathBuf::from("/tmp/test"))];
         let sandbox_config = SandboxConfig {
             image: Some("file:///Users/me/.lima/images/workmux-golden.qcow2".to_string()),
             ..Default::default()
         };
-        let yaml =
-            generate_lima_config("test-vm", &mounts, &sandbox_config, "claude", true).unwrap();
-
-        let parsed: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
-        let images = parsed["images"].as_sequence().unwrap();
-        let image = &images[0];
+        let yaml = generate_test_yaml(&sandbox_config, "claude", true);
+        let parsed = ParsedLimaConfig::parse(&yaml);
+        let image = parsed.first_image();
         assert_eq!(
             image["location"].as_str().unwrap(),
             "file:///Users/me/.lima/images/workmux-golden.qcow2"
@@ -375,14 +415,10 @@ mod tests {
 
     #[test]
     fn test_generate_lima_config_default_image() {
-        let mounts = vec![Mount::rw(PathBuf::from("/tmp/test"))];
         let sandbox_config = SandboxConfig::default();
-        let yaml =
-            generate_lima_config("test-vm", &mounts, &sandbox_config, "claude", true).unwrap();
-
-        let parsed: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
-        let images = parsed["images"].as_sequence().unwrap();
-        let image = &images[0];
+        let yaml = generate_test_yaml(&sandbox_config, "claude", true);
+        let parsed = ParsedLimaConfig::parse(&yaml);
+        let image = parsed.first_image();
         let location = image["location"].as_str().unwrap();
         assert!(location.contains("debian-12-genericcloud"));
         assert!(image["arch"].as_str().is_some());
@@ -390,7 +426,6 @@ mod tests {
 
     #[test]
     fn test_generate_lima_config_skip_default_provision() {
-        let mounts = vec![Mount::rw(PathBuf::from("/tmp/test"))];
         let sandbox_config = SandboxConfig {
             lima: crate::config::LimaConfig {
                 skip_default_provision: Some(true),
@@ -398,11 +433,9 @@ mod tests {
             },
             ..Default::default()
         };
-        let yaml =
-            generate_lima_config("test-vm", &mounts, &sandbox_config, "claude", true).unwrap();
-
-        let parsed: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
-        let provisions = parsed["provision"].as_sequence().unwrap();
+        let yaml = generate_test_yaml(&sandbox_config, "claude", true);
+        let parsed = ParsedLimaConfig::parse(&yaml);
+        let provisions = parsed.provisions();
         assert_eq!(
             provisions.len(),
             0,
@@ -414,7 +447,6 @@ mod tests {
 
     #[test]
     fn test_generate_lima_config_skip_default_provision_with_custom() {
-        let mounts = vec![Mount::rw(PathBuf::from("/tmp/test"))];
         let sandbox_config = SandboxConfig {
             lima: crate::config::LimaConfig {
                 skip_default_provision: Some(true),
@@ -423,11 +455,9 @@ mod tests {
             },
             ..Default::default()
         };
-        let yaml =
-            generate_lima_config("test-vm", &mounts, &sandbox_config, "claude", true).unwrap();
-
-        let parsed: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
-        let provisions = parsed["provision"].as_sequence().unwrap();
+        let yaml = generate_test_yaml(&sandbox_config, "claude", true);
+        let parsed = ParsedLimaConfig::parse(&yaml);
+        let provisions = parsed.provisions();
         assert_eq!(
             provisions.len(),
             1,
@@ -467,13 +497,13 @@ mod tests {
         // First mount: read-write, same host/guest
         let m0 = &mount_list[0];
         assert_eq!(m0["location"].as_str().unwrap(), "/tmp/project");
-        assert_eq!(m0["writable"].as_bool().unwrap(), true);
+        assert!(m0["writable"].as_bool().unwrap());
         assert!(m0["mountPoint"].is_null());
 
         // Second mount: read-only, different guest path
         let m1 = &mount_list[1];
         assert_eq!(m1["location"].as_str().unwrap(), "/tmp/notes");
-        assert_eq!(m1["writable"].as_bool().unwrap(), false);
+        assert!(!m1["writable"].as_bool().unwrap());
         assert_eq!(m1["mountPoint"].as_str().unwrap(), "/mnt/notes");
     }
 
@@ -528,8 +558,24 @@ mod tests {
         let sandbox_config = SandboxConfig::default();
         let yaml = generate_lima_config("test-vm", &mounts, &sandbox_config, "pi", true).unwrap();
 
-        assert!(yaml.contains("@mariozechner/pi-coding-agent"));
-        assert!(yaml.contains("npm install -g"));
+        assert!(yaml.contains("@earendil-works/pi-coding-agent"));
+        assert!(yaml.contains("npm install -g --ignore-scripts"));
+        assert!(!yaml.contains("claude.ai/install.sh"));
+        assert!(!yaml.contains(".claude.json"));
+    }
+
+    #[test]
+    fn test_generate_lima_config_omp_agent() {
+        let mounts = vec![Mount::rw(PathBuf::from("/tmp/test"))];
+        let sandbox_config = SandboxConfig::default();
+        let yaml = generate_lima_config("test-vm", &mounts, &sandbox_config, "omp", true).unwrap();
+
+        assert!(yaml.contains("@oh-my-pi/pi-coding-agent"));
+        assert!(yaml.contains("bun install -g"));
+        assert!(yaml.contains("python3"));
+        assert!(!yaml.contains("nodesource.com"));
+        assert!(!yaml.contains("npm install -g --ignore-scripts"));
+        assert!(!yaml.contains("@earendil-works/pi-coding-agent"));
         assert!(!yaml.contains("claude.ai/install.sh"));
         assert!(!yaml.contains(".claude.json"));
     }
@@ -608,8 +654,21 @@ mod tests {
     #[test]
     fn test_lima_install_script_for_agent_pi() {
         let script = lima_install_script_for_agent("pi");
-        assert!(script.contains("@mariozechner/pi-coding-agent"));
-        assert!(script.contains("npm install -g"));
+        assert!(script.contains("@earendil-works/pi-coding-agent"));
+        assert!(script.contains("npm install -g --ignore-scripts"));
+    }
+
+    #[test]
+    fn test_lima_install_script_for_agent_omp() {
+        let script = lima_install_script_for_agent("omp");
+        assert!(script.contains("@oh-my-pi/pi-coding-agent"));
+        assert!(script.contains("bun install -g"));
+        assert!(script.contains("python3"));
+        assert!(!script.contains("nodesource.com"));
+        assert!(!script.contains("npm install -g --ignore-scripts"));
+        assert!(!script.contains("@earendil-works/pi-coding-agent"));
+        assert!(!script.contains("claude.ai/install.sh"));
+        assert!(!script.contains(".claude.json"));
     }
 
     #[test]

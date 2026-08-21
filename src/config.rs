@@ -91,7 +91,47 @@ pub struct DashboardConfig {
     /// Show check pass/total counts alongside check icon (default: false)
     #[serde(default)]
     pub show_check_counts: Option<bool>,
+
+    /// Columns of the agents table, in display order. Columns left out of the
+    /// list are not rendered.
+    /// Default: number, project, worktree, git, pr, status, time, title.
+    pub agent_columns: Option<Vec<AgentColumn>>,
 }
+
+/// A configurable column of the dashboard agents table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentColumn {
+    /// Jump key of the row, shown under the `#` header.
+    Number,
+    /// Project name.
+    Project,
+    /// Worktree name, with a pane suffix for multi-pane windows.
+    Worktree,
+    /// Git status of the worktree.
+    Git,
+    /// Pull request and check status. Rendered only while at least one agent
+    /// has GitHub status to show.
+    Pr,
+    /// Agent status (icons).
+    Status,
+    /// Time elapsed in the current status.
+    Time,
+    /// Agent pane title.
+    Title,
+}
+
+/// Columns used when the config does not set `dashboard.agent_columns`.
+pub const DEFAULT_AGENT_COLUMNS: [AgentColumn; 8] = [
+    AgentColumn::Number,
+    AgentColumn::Project,
+    AgentColumn::Worktree,
+    AgentColumn::Git,
+    AgentColumn::Pr,
+    AgentColumn::Status,
+    AgentColumn::Time,
+    AgentColumn::Title,
+];
 
 impl DashboardConfig {
     pub fn commit(&self) -> &str {
@@ -108,6 +148,28 @@ impl DashboardConfig {
     /// Default: 60
     pub fn preview_size(&self) -> u8 {
         self.preview_size.unwrap_or(60).clamp(10, 90)
+    }
+
+    /// Columns of the agents table, in display order. Duplicates are dropped so
+    /// a column is never rendered twice, and an empty or absent list falls back
+    /// to the default order.
+    pub fn agent_columns(&self) -> Vec<AgentColumn> {
+        let Some(configured) = self.agent_columns.as_ref() else {
+            return DEFAULT_AGENT_COLUMNS.to_vec();
+        };
+
+        let mut seen = Vec::new();
+        for column in configured {
+            if !seen.contains(column) {
+                seen.push(*column);
+            }
+        }
+
+        if seen.is_empty() {
+            DEFAULT_AGENT_COLUMNS.to_vec()
+        } else {
+            seen
+        }
     }
 
     /// Whether to show check pass/total counts alongside check icons.
@@ -221,10 +283,35 @@ pub struct SidebarConfig {
 
     /// Per-agent icon overrides.
     pub agent_icons: Option<AgentIcons>,
+
+    /// Row ordering: "recency" (default) or "window".
+    pub sort: Option<SidebarSort>,
+
+    /// Dim agents whose status has not changed for the stale threshold.
+    /// Default: true.
+    pub dim_stale: Option<bool>,
+}
+
+impl SidebarConfig {
+    pub fn dim_stale(&self) -> bool {
+        self.dim_stale.unwrap_or(true)
+    }
+}
+
+/// Sidebar row ordering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SidebarSort {
+    /// Most recent status change first, sleeping agents last.
+    #[default]
+    Recency,
+    /// Multiplexer window order (session name, then window index). Keeps
+    /// rows stable while agents work, matching the tmux window list.
+    Window,
 }
 
 /// Sidebar pane position.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum SidebarPosition {
     #[default]
@@ -264,53 +351,66 @@ impl Serialize for SidebarWidth {
     }
 }
 
-impl<'de> Deserialize<'de> for SidebarWidth {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        use serde::de;
+macro_rules! impl_dimension_deserialize {
+    ($name:ident, $dimension:literal, $expect:literal) => {
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                use serde::de;
 
-        struct SidebarWidthVisitor;
+                struct Visitor;
 
-        impl<'de> de::Visitor<'de> for SidebarWidthVisitor {
-            type Value = SidebarWidth;
+                impl<'de> de::Visitor<'de> for Visitor {
+                    type Value = $name;
 
-            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                formatter.write_str("a number (columns) or a string like \"15%\"")
-            }
-
-            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                Ok(SidebarWidth::Absolute(v as u16))
-            }
-
-            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                if v < 0 {
-                    return Err(de::Error::custom("width cannot be negative"));
-                }
-                Ok(SidebarWidth::Absolute(v as u16))
-            }
-
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                if let Some(pct) = v.strip_suffix('%') {
-                    let p: u16 = pct
-                        .trim()
-                        .parse()
-                        .map_err(|_| de::Error::custom("invalid percentage"))?;
-                    if p == 0 || p > 100 {
-                        return Err(de::Error::custom("percentage must be 1-100"));
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        formatter.write_str($expect)
                     }
-                    Ok(SidebarWidth::Percent(p))
-                } else {
-                    let w: u16 = v
-                        .trim()
-                        .parse()
-                        .map_err(|_| de::Error::custom("invalid width"))?;
-                    Ok(SidebarWidth::Absolute(w))
+
+                    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                        Ok($name::Absolute(v as u16))
+                    }
+
+                    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                        if v < 0 {
+                            return Err(de::Error::custom(concat!(
+                                $dimension,
+                                " cannot be negative"
+                            )));
+                        }
+                        Ok($name::Absolute(v as u16))
+                    }
+
+                    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                        if let Some(pct) = v.strip_suffix('%') {
+                            let p: u16 = pct
+                                .trim()
+                                .parse()
+                                .map_err(|_| de::Error::custom("invalid percentage"))?;
+                            if p == 0 || p > 100 {
+                                return Err(de::Error::custom("percentage must be 1-100"));
+                            }
+                            Ok($name::Percent(p))
+                        } else {
+                            let val: u16 = v
+                                .trim()
+                                .parse()
+                                .map_err(|_| de::Error::custom(concat!("invalid ", $dimension)))?;
+                            Ok($name::Absolute(val))
+                        }
+                    }
                 }
+
+                deserializer.deserialize_any(Visitor)
             }
         }
-
-        deserializer.deserialize_any(SidebarWidthVisitor)
-    }
+    };
 }
+
+impl_dimension_deserialize!(
+    SidebarWidth,
+    "width",
+    "a number (columns) or a string like \"15%\""
+);
 
 /// Sidebar height: either absolute rows or a percentage of terminal height.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -338,53 +438,11 @@ impl Serialize for SidebarHeight {
     }
 }
 
-impl<'de> Deserialize<'de> for SidebarHeight {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        use serde::de;
-
-        struct SidebarHeightVisitor;
-
-        impl<'de> de::Visitor<'de> for SidebarHeightVisitor {
-            type Value = SidebarHeight;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                formatter.write_str("a number (rows) or a string like \"10%\"")
-            }
-
-            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                Ok(SidebarHeight::Absolute(v as u16))
-            }
-
-            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                if v < 0 {
-                    return Err(de::Error::custom("height cannot be negative"));
-                }
-                Ok(SidebarHeight::Absolute(v as u16))
-            }
-
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                if let Some(pct) = v.strip_suffix('%') {
-                    let p: u16 = pct
-                        .trim()
-                        .parse()
-                        .map_err(|_| de::Error::custom("invalid percentage"))?;
-                    if p == 0 || p > 100 {
-                        return Err(de::Error::custom("percentage must be 1-100"));
-                    }
-                    Ok(SidebarHeight::Percent(p))
-                } else {
-                    let h: u16 = v
-                        .trim()
-                        .parse()
-                        .map_err(|_| de::Error::custom("invalid height"))?;
-                    Ok(SidebarHeight::Absolute(h))
-                }
-            }
-        }
-
-        deserializer.deserialize_any(SidebarHeightVisitor)
-    }
-}
+impl_dimension_deserialize!(
+    SidebarHeight,
+    "height",
+    "a number (rows) or a string like \"10%\""
+);
 
 /// Configuration for a single window within a session (session mode only)
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -406,6 +464,7 @@ pub struct Config {
     pub main_branch: Option<String>,
 
     /// Default base branch/commit to branch from when creating new worktrees.
+    /// The value "auto" uses the effective main branch.
     /// Used as fallback when --base is not passed to `workmux add`.
     #[serde(default)]
     pub base_branch: Option<String>,
@@ -501,6 +560,10 @@ pub struct Config {
     #[serde(default)]
     pub mode: Option<MuxMode>,
 
+    /// Placement for new tmux windows in window mode.
+    #[serde(default)]
+    pub window_placement: Option<WindowPlacement>,
+
     /// Automatically check for updates in the background. Default: true
     #[serde(default)]
     pub auto_update_check: Option<bool>,
@@ -520,23 +583,74 @@ pub struct Config {
     #[serde(skip)]
     pub agent_type: Option<String>,
 
+    /// Selected agent name before resolving through the agents map.
+    /// Set internally during config loading, not deserialized.
+    #[serde(skip)]
+    pub selected_agent: Option<String>,
+
     /// Container sandbox configuration
     #[serde(default)]
     pub sandbox: SandboxConfig,
 }
 
-/// A named agent entry: either a plain command string or a `{ command, type }` object.
+/// A named agent environment value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AgentEnvValue {
+    Literal(String),
+    FromEnv {
+        #[serde(rename = "from_env")]
+        from_env: String,
+    },
+}
+
+impl AgentEnvValue {
+    pub fn shell_value(&self) -> String {
+        match self {
+            Self::Literal(value) => crate::multiplexer::agent::shell_quote(value),
+            Self::FromEnv { from_env } => format!("\"${}\"", from_env),
+        }
+    }
+}
+
+fn is_valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// A named agent entry: either a plain command string or a structured launch profile.
 ///
 /// Deserializes from:
 /// - `"claude --flags"` (string shorthand)
 /// - `{ command: "/path/to/wrapper", type: "claude" }` (explicit type override)
+/// - `{ type: "claude", args: ["-p"], env: { KEY: value } }`
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentEntry {
-    pub command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
     /// Explicit agent type override for profile detection.
     /// When set, profile resolution uses this instead of the executable stem.
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     pub agent_type: Option<String>,
+    /// Arguments appended after the executable, before any injected prompt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Environment variables set for this agent process.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, AgentEnvValue>,
+}
+
+impl AgentEntry {
+    pub fn command_or_default(&self, name: &str) -> String {
+        self.command
+            .clone()
+            .or_else(|| self.agent_type.clone())
+            .unwrap_or_else(|| name.to_string())
+    }
 }
 
 impl<'de> Deserialize<'de> for AgentEntry {
@@ -549,31 +663,64 @@ impl<'de> Deserialize<'de> for AgentEntry {
         enum RawEntry {
             String(String),
             Map {
-                command: String,
+                #[serde(default)]
+                command: Option<String>,
                 #[serde(rename = "type")]
                 agent_type: Option<String>,
+                #[serde(default)]
+                args: Vec<String>,
+                #[serde(default)]
+                env: BTreeMap<String, AgentEnvValue>,
             },
         }
 
         match RawEntry::deserialize(deserializer)? {
             RawEntry::String(s) => Ok(AgentEntry {
-                command: s,
+                command: Some(s),
                 agent_type: None,
+                args: Vec::new(),
+                env: BTreeMap::new(),
             }),
             RawEntry::Map {
                 command,
                 agent_type,
-            } => Ok(AgentEntry {
-                command,
-                agent_type,
-            }),
+                args,
+                env,
+            } => {
+                for (key, value) in &env {
+                    if !is_valid_env_name(key) {
+                        return Err(serde::de::Error::custom(format!(
+                            "agent env key must be a valid environment variable name: {key}"
+                        )));
+                    }
+                    if let AgentEnvValue::FromEnv { from_env } = value
+                        && !is_valid_env_name(from_env)
+                    {
+                        return Err(serde::de::Error::custom(format!(
+                            "agent env from_env value must be a valid environment variable name: {from_env}"
+                        )));
+                    }
+                }
+                Ok(AgentEntry {
+                    command,
+                    agent_type,
+                    args,
+                    env,
+                })
+            }
         }
     }
 }
 
-/// Configuration for a single tmux pane
+/// Configuration for a single multiplexer pane
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct PaneConfig {
+    /// Optional display name for the pane.
+    ///
+    /// Supported by the Zellij backend. Other backends may ignore this value.
+    #[serde(default)]
+    pub name: Option<String>,
+
     /// A command to run when the pane is created. The pane will remain open
     /// with an interactive shell after the command completes. If not provided,
     /// the pane will start with the default shell.
@@ -584,7 +731,7 @@ pub struct PaneConfig {
     #[serde(default)]
     pub focus: bool,
 
-    /// Split direction from the previous pane (horizontal or vertical)
+    /// Split direction from the previous pane (horizontal, vertical, or zellij-only stacked)
     #[serde(default)]
     pub split: Option<SplitDirection>,
 
@@ -622,6 +769,7 @@ pub struct LayoutConfig {
 pub enum SplitDirection {
     Horizontal,
     Vertical,
+    Stacked,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Default)]
@@ -653,7 +801,7 @@ impl<'de> serde::Deserialize<'de> for ThemeMode {
 }
 
 /// Named color scheme for the dashboard
-#[derive(Debug, Serialize, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ThemeScheme {
     #[default]
     Default,
@@ -731,6 +879,12 @@ impl ThemeScheme {
     }
 }
 
+impl serde::Serialize for ThemeScheme {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.slug())
+    }
+}
+
 impl<'de> serde::Deserialize<'de> for ThemeScheme {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
@@ -785,6 +939,7 @@ pub struct CustomThemeColors {
 pub struct ThemeConfig {
     pub scheme: ThemeScheme,
     /// None = auto-detect from terminal background
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<ThemeMode>,
     /// Custom color overrides applied on top of the base scheme
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -860,6 +1015,17 @@ impl<'de> serde::Deserialize<'de> for ThemeConfig {
 
         d.deserialize_any(ThemeVisitor)
     }
+}
+
+/// Placement for new tmux windows in window mode.
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowPlacement {
+    /// Place the new window immediately after the calling window.
+    #[default]
+    AfterCurrent,
+    /// Place the new window after the rightmost window in the current session.
+    Rightmost,
 }
 
 /// Mode for multiplexer operations: create windows within the current session or create new sessions
@@ -1167,6 +1333,10 @@ pub struct LimaConfig {
     /// Custom `provision` script still runs if specified.
     #[serde(default)]
     pub skip_default_provision: Option<bool>,
+
+    /// Accept Lima's reduced Git metadata isolation without an interactive prompt.
+    #[serde(default)]
+    pub accept_reduced_git_metadata_isolation: Option<bool>,
 }
 
 impl LimaConfig {
@@ -1194,6 +1364,10 @@ impl LimaConfig {
         self.skip_default_provision.unwrap_or(false)
     }
 
+    pub fn accepts_reduced_git_metadata_isolation(&self) -> bool {
+        self.accept_reduced_git_metadata_isolation.unwrap_or(false)
+    }
+
     /// Merge: project overrides global, per-field.
     fn merge(global: Self, project: Self) -> Self {
         Self {
@@ -1206,6 +1380,9 @@ impl LimaConfig {
             skip_default_provision: project
                 .skip_default_provision
                 .or(global.skip_default_provision),
+            accept_reduced_git_metadata_isolation: project
+                .accept_reduced_git_metadata_isolation
+                .or(global.accept_reduced_git_metadata_isolation),
         }
     }
 }
@@ -1390,11 +1567,46 @@ pub struct ContainerConfig {
     /// (Apple Container).
     #[serde(default)]
     pub excluded_files: Option<Vec<String>>,
+
+    /// OCI runtime to run the container under (docker/local Podman `--runtime`).
+    /// When unset, workmux omits `--runtime` and the engine uses its configured
+    /// default. Set to e.g. "kata" to run the container under a VM-based OCI
+    /// runtime for stronger isolation. The named runtime must be installed and
+    /// registered with the container runtime. Global-only: ignored in project
+    /// config, since it changes the isolation boundary.
+    #[serde(default)]
+    pub oci_runtime: Option<String>,
+
+    /// Extra Linux capabilities to grant the container (docker/podman
+    /// `--cap-add`). Each entry is passed verbatim, e.g. "ALL" or "SYS_ADMIN".
+    /// Global-only: ignored in project config, since capabilities relax the
+    /// isolation boundary. Empty by default.
+    ///
+    /// Needed for docker-in-docker under a VM runtime (`oci_runtime: kata`),
+    /// where `--privileged` is not usable (it injects host device nodes that
+    /// collide with the guest's, failing to boot). Granting capabilities +
+    /// security_opt instead boots cleanly, and the daemon stays confined to
+    /// the guest VM.
+    #[serde(default)]
+    pub cap_add: Option<Vec<String>>,
+
+    /// Extra security options for the container (docker/podman
+    /// `--security-opt`). Each entry is passed verbatim, e.g.
+    /// "seccomp=unconfined" or "systempaths=unconfined". Global-only: ignored
+    /// in project config, since these options control the isolation boundary.
+    /// Empty by default. See `cap_add` for the docker-in-docker rationale.
+    #[serde(default)]
+    pub security_opt: Option<Vec<String>>,
 }
 
 impl ContainerConfig {
     pub fn runtime(&self) -> SandboxRuntime {
         self.runtime.unwrap_or_else(SandboxRuntime::detect)
+    }
+
+    /// OCI runtime name to pass to `docker/podman run --runtime`, if configured.
+    pub fn oci_runtime(&self) -> Option<&str> {
+        self.oci_runtime.as_deref()
     }
 
     pub fn devices(&self) -> &[ContainerDevice] {
@@ -1403,6 +1615,18 @@ impl ContainerConfig {
 
     pub fn group_add(&self) -> &[String] {
         self.group_add.as_deref().unwrap_or(&[])
+    }
+
+    /// Extra capabilities to pass to `docker/podman run --cap-add`.
+    /// Returns empty slice when unset.
+    pub fn cap_add(&self) -> &[String] {
+        self.cap_add.as_deref().unwrap_or(&[])
+    }
+
+    /// Extra security options to pass to `docker/podman run --security-opt`.
+    /// Returns empty slice when unset.
+    pub fn security_opt(&self) -> &[String] {
+        self.security_opt.as_deref().unwrap_or(&[])
     }
 
     /// Files to mask out of the worktree bind mount (relative to worktree root).
@@ -1422,10 +1646,10 @@ impl ContainerConfig {
         Ok(())
     }
 
-    /// Merge: project overrides global, per-field, EXCEPT for `devices` and
-    /// `group_add` which are security-sensitive and global-only. Warnings for
-    /// project-level attempts are emitted in `Config::merge` where both values
-    /// are visible.
+    /// Merge: project overrides global, per-field, EXCEPT for `devices`,
+    /// `group_add`, `oci_runtime`, `cap_add` and `security_opt` which are
+    /// security-sensitive and global-only. Warnings for project-level attempts
+    /// are emitted in `Config::merge` where both values are visible.
     fn merge(global: Self, project: Self) -> Self {
         // Security: excluded_files is global-only. Project config cannot set it --
         // otherwise a repo's .workmux.yaml could delete user-level secret
@@ -1443,6 +1667,9 @@ impl ContainerConfig {
             devices: global.devices,
             group_add: global.group_add,
             excluded_files: global.excluded_files,
+            oci_runtime: global.oci_runtime,
+            cap_add: global.cap_add,
+            security_opt: global.security_opt,
         }
     }
 }
@@ -1737,6 +1964,14 @@ impl SandboxConfig {
     /// Performs `{agent}` substitution and tilde expansion on the configured path.
     /// Falls back to the agent's default config directory when not configured.
     pub fn resolved_agent_config_dir(&self, agent: &str) -> Option<PathBuf> {
+        self.resolved_agent_config_dir_with_env(agent, |key| std::env::var_os(key))
+    }
+
+    fn resolved_agent_config_dir_with_env(
+        &self,
+        agent: &str,
+        get_env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> Option<PathBuf> {
         if let Some(ref dir) = self.agent_config_dir {
             let expanded = dir.replace("{agent}", agent);
             Some(crate::util::expand_tilde(&expanded))
@@ -1746,9 +1981,13 @@ impl SandboxConfig {
                 "claude" => Some(home.join(".claude")),
                 "copilot" => Some(home.join(".copilot")),
                 "gemini" => Some(home.join(".gemini")),
+                "agy" => Some(home.join(".gemini/antigravity-cli")),
                 "codex" => Some(home.join(".codex")),
                 "opencode" => Some(home.join(".local/share/opencode")),
                 "pi" => Some(home.join(".pi/agent")),
+                "omp" => Some(crate::agent_setup::omp::omp_agent_dir_with_env(
+                    &home, get_env,
+                )),
                 _ => None,
             }
         }
@@ -1756,7 +1995,7 @@ impl SandboxConfig {
 }
 
 /// Result of config discovery, including the relative path from repo root
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConfigLocation {
     /// Absolute path to the config file
     pub config_path: PathBuf,
@@ -1876,6 +2115,12 @@ pub fn validate_windows_config(windows: &[WindowConfig]) -> anyhow::Result<()> {
 /// Validate pane configuration
 pub fn validate_panes_config(panes: &[PaneConfig]) -> anyhow::Result<()> {
     for (i, pane) in panes.iter().enumerate() {
+        if let Some(name) = pane.name.as_deref()
+            && name.trim().is_empty()
+        {
+            anyhow::bail!("Pane {} has an empty 'name'.", i);
+        }
+
         if i == 0 {
             // First pane cannot have a split or size
             if pane.split.is_some() {
@@ -1907,6 +2152,15 @@ pub fn validate_panes_config(panes: &[PaneConfig]) -> anyhow::Result<()> {
                 "Pane {} has invalid percentage {}. Must be between 1 and 100.",
                 i,
                 p
+            );
+        }
+
+        if matches!(pane.split, Some(SplitDirection::Stacked))
+            && (pane.size.is_some() || pane.percentage.is_some())
+        {
+            anyhow::bail!(
+                "Pane {} with 'split: stacked' cannot have 'size' or 'percentage' specified.",
+                i
             );
         }
 
@@ -2020,6 +2274,33 @@ impl Config {
         cli_agent: Option<&str>,
         config_override: Option<&Path>,
     ) -> anyhow::Result<(Self, Option<ConfigLocation>)> {
+        let frozen_path = std::env::var_os(crate::frozen_config::FROZEN_CONFIG_ENV);
+        Self::load_with_location_from_sources(
+            start_dir,
+            cli_agent,
+            config_override,
+            frozen_path.as_deref().map(Path::new),
+            crate::sandbox::guest::is_sandbox_guest(),
+        )
+    }
+
+    fn load_with_location_from_sources(
+        start_dir: &std::path::Path,
+        cli_agent: Option<&str>,
+        config_override: Option<&Path>,
+        frozen_path: Option<&Path>,
+        is_sandbox_guest: bool,
+    ) -> anyhow::Result<(Self, Option<ConfigLocation>)> {
+        if let Some(path) = frozen_path {
+            if is_sandbox_guest {
+                anyhow::bail!("Frozen configuration is only valid for host commands");
+            }
+            if config_override.is_some() {
+                anyhow::bail!("Frozen configuration cannot be combined with --config");
+            }
+            return crate::frozen_config::load(path);
+        }
+
         debug!(start_dir = %start_dir.display(), "config:loading with location from");
         let global_config = Self::load_global()?.unwrap_or_default();
 
@@ -2106,10 +2387,12 @@ impl Config {
 
         let mut config = global_config.merge(project_config);
 
+        config.selected_agent = Some(final_agent.clone());
+
         // Resolve agent name through agents map
         if let Some(entry) = config.agents.get(&final_agent) {
             config.agent_type = entry.agent_type.clone();
-            config.agent = Some(entry.command.clone());
+            config.agent = Some(entry.command_or_default(&final_agent));
         } else {
             config.agent = Some(final_agent);
         }
@@ -2186,10 +2469,11 @@ impl Config {
             global: Option<Vec<String>>,
             project: Option<Vec<String>>,
         ) -> Option<Vec<String>> {
-            match (global, project) {
-                (Some(global_items), Some(project_items)) => {
+            match project {
+                Some(project_items) => {
                     let has_placeholder = project_items.iter().any(|s| s == "<global>");
                     if has_placeholder {
+                        let global_items = global.unwrap_or_default();
                         let mut result = Vec::new();
                         for item in project_items {
                             if item == "<global>" {
@@ -2203,7 +2487,7 @@ impl Config {
                         Some(project_items)
                     }
                 }
-                (global, project) => project.or(global),
+                None => global,
             }
         }
 
@@ -2317,6 +2601,9 @@ impl Config {
         // Special case: mode (project wins if explicitly set)
         merged.mode = project.mode.or(self.mode);
 
+        // Special case: window_placement (project wins if explicitly set)
+        merged.window_placement = project.window_placement.or(self.window_placement);
+
         // List values with "<global>" placeholder support
         merged.post_create = merge_vec_with_placeholder(self.post_create, project.post_create);
         merged.pre_merge = merge_vec_with_placeholder(self.pre_merge, project.pre_merge);
@@ -2347,6 +2634,11 @@ impl Config {
                 .dashboard
                 .show_check_counts
                 .or(self.dashboard.show_check_counts),
+            agent_columns: project
+                .dashboard
+                .agent_columns
+                .clone()
+                .or_else(|| self.dashboard.agent_columns.clone()),
         };
 
         // Sidebar config: per-field override
@@ -2377,6 +2669,8 @@ impl Config {
                 }
                 (g, p) => p.or(g),
             },
+            sort: project.sidebar.sort.or(self.sidebar.sort),
+            dim_stale: project.sidebar.dim_stale.or(self.sidebar.dim_stale),
         };
 
         // Sandbox config: per-field override with nested struct merging
@@ -2470,10 +2764,14 @@ impl Config {
                 self.sandbox.agent_config_dir.clone()
             },
             lima: LimaConfig::merge(self.sandbox.lima, project.sandbox.lima),
-            // Security: sandbox.container.devices and sandbox.container.group_add
-            // are global-only. They expose host hardware and can expand
-            // filesystem access via supplementary groups, so a malicious repo
-            // must not be able to enable them via .workmux.yaml.
+            // Security: sandbox.container.devices, group_add, oci_runtime,
+            // cap_add and security_opt are global-only. devices/group_add
+            // expose host hardware and can expand filesystem access via
+            // supplementary groups; oci_runtime changes the isolation boundary
+            // (e.g. a VM runtime vs runc); cap_add/security_opt control the
+            // container's capability/seccomp/apparmor confinement, and permissive
+            // values relax it. A malicious repo must not be able to set them via
+            // .workmux.yaml.
             container: {
                 if project.sandbox.container.devices.is_some() {
                     tracing::warn!(
@@ -2484,6 +2782,24 @@ impl Config {
                 if project.sandbox.container.group_add.is_some() {
                     tracing::warn!(
                         "sandbox.container.group_add in project config (.workmux.yaml) is ignored -- \
+                        move it to your global config (~/.config/workmux/config.yaml)"
+                    );
+                }
+                if project.sandbox.container.oci_runtime.is_some() {
+                    tracing::warn!(
+                        "sandbox.container.oci_runtime in project config (.workmux.yaml) is ignored -- \
+                        move it to your global config (~/.config/workmux/config.yaml)"
+                    );
+                }
+                if project.sandbox.container.cap_add.is_some() {
+                    tracing::warn!(
+                        "sandbox.container.cap_add in project config (.workmux.yaml) is ignored -- \
+                        move it to your global config (~/.config/workmux/config.yaml)"
+                    );
+                }
+                if project.sandbox.container.security_opt.is_some() {
+                    tracing::warn!(
+                        "sandbox.container.security_opt in project config (.workmux.yaml) is ignored -- \
                         move it to your global config (~/.config/workmux/config.yaml)"
                     );
                 }
@@ -2525,11 +2841,11 @@ impl Config {
         merged
     }
 
-    /// Get default panes.
-    fn default_panes() -> Vec<PaneConfig> {
+    /// Build the default two-pane layout with an optional primary command.
+    fn default_panes_with_primary(command: Option<&str>) -> Vec<PaneConfig> {
         vec![
             PaneConfig {
-                command: None, // Default shell
+                command: command.map(str::to_string),
                 focus: true,
                 ..Default::default()
             },
@@ -2541,20 +2857,14 @@ impl Config {
         ]
     }
 
+    /// Get default panes.
+    fn default_panes() -> Vec<PaneConfig> {
+        Self::default_panes_with_primary(None)
+    }
+
     /// Get default panes for a Claude project.
     fn agent_default_panes() -> Vec<PaneConfig> {
-        vec![
-            PaneConfig {
-                command: Some("<agent>".to_string()),
-                focus: true,
-                ..Default::default()
-            },
-            PaneConfig {
-                command: Some("clear".to_string()),
-                split: Some(SplitDirection::Horizontal),
-                ..Default::default()
-            },
-        ]
+        Self::default_panes_with_primary(Some("<agent>"))
     }
 
     /// Get the window prefix to use.
@@ -2573,6 +2883,11 @@ impl Config {
     /// Returns the configured value or defaults to Window.
     pub fn mode(&self) -> MuxMode {
         self.mode.unwrap_or(MuxMode::Window)
+    }
+
+    /// Get the window placement strategy.
+    pub fn window_placement(&self) -> WindowPlacement {
+        self.window_placement.unwrap_or_default()
     }
 
     /// Create an example .workmux.yaml configuration file
@@ -2632,9 +2947,10 @@ pub const EXAMPLE_PROJECT_CONFIG: &str = r#"# workmux project configuration
 # main_branch: main
 
 # Default base branch/commit to branch from when creating new worktrees.
+# Use "auto" to branch from main_branch or the locally detected main/master branch.
 # The --base CLI flag always overrides this.
 # Default: The currently checked out branch.
-# base_branch: main
+# base_branch: auto
 
 # Default merge strategy for `workmux merge`.
 # Options: merge (default), rebase, squash
@@ -2673,18 +2989,25 @@ pub const EXAMPLE_PROJECT_CONFIG: &str = r#"# workmux project configuration
 
 # Mode for tmux operations: window (default) or session.
 # - window: Create windows within the current tmux session
-# - session: Create new tmux sessions for each worktree (useful for session-per-project workflows)
+# - session: Create tmux sessions for each worktree
 # mode: session
+
+# Placement for new tmux windows in window mode.
+# Options: after_current (default), rightmost
+# window_placement: rightmost
 
 # Custom tmux pane layout (mutually exclusive with 'windows').
 # Default: Two-pane layout with shell and clear command.
 # panes:
 #   - command: pnpm install
+#     name: deps
 #     focus: true
 #   - split: horizontal
 #   - command: clear
 #     split: vertical
 #     size: 5
+#   - command: just test --watch
+#     split: stacked  # Zellij only
 
 # Multiple windows per session (session mode only, mutually exclusive with 'panes').
 # Each window can have its own pane layout. Unnamed windows get tmux's
@@ -2755,12 +3078,14 @@ pub const EXAMPLE_PROJECT_CONFIG: &str = r#"# workmux project configuration
 # Commands to run before worktree removal (during merge or remove).
 # Useful for backing up gitignored files before cleanup.
 # Default: Auto-detects Node.js projects and fast-deletes node_modules.
+# Use "<global>" to inherit from global config.
 # Set to empty list to disable: `pre_remove: []`
 # Environment variables available:
 #   - WM_HANDLE: The worktree handle (directory name)
 #   - WM_WORKTREE_PATH: Absolute path of the worktree being deleted
 #   - WM_PROJECT_ROOT: Absolute path of the main project directory
 # pre_remove:
+#   - "<global>"
 #   - mkdir -p "$WM_PROJECT_ROOT/artifacts/$WM_HANDLE"
 #   - cp -r test-results/ "$WM_PROJECT_ROOT/artifacts/$WM_HANDLE/"
 
@@ -2788,10 +3113,13 @@ pub const EXAMPLE_PROJECT_CONFIG: &str = r#"# workmux project configuration
 # Actions for dashboard keybindings (c = commit, m = merge).
 # Values are sent to the agent's pane. Use ! prefix for shell commands.
 # Preview size (10-90): larger = more preview, less table. Use +/- keys to adjust.
+# Columns of the agents table, in display order. Omit a column to hide it:
+# number, project, worktree, git, pr, status, time, title.
 # dashboard:
 #   commit: "Commit staged changes with a descriptive message"
 #   merge: "!workmux merge"
 #   preview_size: 60
+#   agent_columns: [number, project, worktree, git, pr, status, time, title]
 
 #-------------------------------------------------------------------------------
 # Sidebar
@@ -2814,6 +3142,9 @@ pub const EXAMPLE_PROJECT_CONFIG: &str = r#"# workmux project configuration
 #   # Default: "tiles". Can be toggled at runtime with 'v' key.
 #   layout: tiles
 #
+#   # Dim agents whose status has not changed for one hour. Default: true.
+#   dim_stale: true
+#
 #   horizontal:
 #     item_width: 24  # horizontal chip width in columns, clamped 12-80
 #
@@ -2835,6 +3166,17 @@ pub const EXAMPLE_PROJECT_CONFIG: &str = r#"# workmux project configuration
 #   #   runtime: docker          # docker | podman | apple-container
 #   #   # memory: 16G            # VM memory limit (apple-container default: 16G)
 #   #   # cpus: 4                # VM CPU count (only passed when set)
+#   #   # OCI runtime to run under (docker/local Podman --runtime). Unset omits
+#   #   # the flag and uses the engine's configured default.
+#   #   # Set to e.g. "kata" for VM-based isolation (runtime must be installed
+#   #   # and registered). GLOBAL-ONLY: ignored in a project .workmux.yaml.
+#   #   # oci_runtime: kata
+#   #   # Extra capabilities / security options (docker/podman --cap-add /
+#   #   # --security-opt). Empty by default and GLOBAL-ONLY. Permissive values
+#   #   # weaken host-kernel container isolation unless paired with a VM runtime.
+#   #   # Main use: docker-in-docker under oci_runtime: kata.
+#   #   # cap_add: [ALL]
+#   #   # security_opt: [seccomp=unconfined, apparmor=unconfined, systempaths=unconfined]
 #   #   # Mask files out of the worktree bind mounts (paths relative to the
 #   #   # worktree root). Each listed file is shadowed by /dev/null so the
 #   #   # sandboxed agent cannot read it. Missing files are skipped.
@@ -2903,18 +3245,6 @@ pub fn tmux_global_path() -> Option<String> {
     output.strip_prefix("PATH=").map(|s| s.to_string())
 }
 
-pub fn split_first_token(command: &str) -> Option<(&str, &str)> {
-    let trimmed = command.trim_start();
-    if trimmed.is_empty() {
-        return None;
-    }
-    Some(
-        trimmed
-            .split_once(char::is_whitespace)
-            .unwrap_or((trimmed, "")),
-    )
-}
-
 /// Checks if a command string corresponds to the given agent command.
 ///
 /// Returns true if:
@@ -2943,9 +3273,9 @@ pub fn is_agent_command(command_line: &str, agent_command: &str) -> bool {
         return false;
     }
 
-    let resolved_cmd = resolve_executable_path(cmd_token).unwrap_or_else(|| cmd_token.to_string());
+    let resolved_cmd = resolve_executable_path(&cmd_token).unwrap_or_else(|| cmd_token.to_string());
     let resolved_agent =
-        resolve_executable_path(agent_token).unwrap_or_else(|| agent_token.to_string());
+        resolve_executable_path(&agent_token).unwrap_or_else(|| agent_token.to_string());
 
     let cmd_stem = Path::new(&resolved_cmd).file_stem();
     let agent_stem = Path::new(&resolved_agent).file_stem();
@@ -2958,12 +3288,321 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        AgentIconConfig, AgentIconDetails, AllowedDomainDetails, AllowedDomainEntry, Config,
-        ContainerConfig, ContainerDevice, ExtraMount, LayoutConfig, LimaConfig, NetworkConfig,
-        NetworkPolicy, PaneConfig, SandboxConfig, SandboxRuntime, SandboxTarget, SidebarHeight,
-        SidebarPosition, SidebarWidth, SplitDirection, ToolchainMode, is_agent_command,
-        split_first_token, validate_domain, validate_group_add_entry, validate_layouts_config,
+        AgentColumn, AgentEnvValue, AgentIconConfig, AgentIconDetails, AllowedDomainDetails,
+        AllowedDomainEntry, Config, ContainerConfig, ContainerDevice, DEFAULT_AGENT_COLUMNS,
+        ExtraMount, FileConfig, LayoutConfig, LimaConfig, NetworkConfig, NetworkPolicy, PaneConfig,
+        SandboxConfig, SandboxRuntime, SandboxTarget, SidebarHeight, SidebarPosition, SidebarWidth,
+        SplitDirection, ToolchainMode, WindowPlacement, is_agent_command, validate_domain,
+        validate_group_add_entry, validate_layouts_config,
     };
+    use crate::test_support;
+    use tempfile::TempDir;
+
+    #[test]
+    fn agent_columns_default_when_unset() {
+        let config = Config::default();
+        assert_eq!(
+            config.dashboard.agent_columns(),
+            vec![
+                AgentColumn::Number,
+                AgentColumn::Project,
+                AgentColumn::Worktree,
+                AgentColumn::Git,
+                AgentColumn::Pr,
+                AgentColumn::Status,
+                AgentColumn::Time,
+                AgentColumn::Title
+            ]
+        );
+    }
+
+    #[test]
+    fn agent_columns_follow_configured_order() {
+        let config: Config = serde_yaml::from_str(
+            "dashboard:\n  agent_columns: [title, status, number, worktree, git, pr, project, time]\n",
+        )
+        .expect("config parses");
+        assert_eq!(
+            config.dashboard.agent_columns(),
+            vec![
+                AgentColumn::Title,
+                AgentColumn::Status,
+                AgentColumn::Number,
+                AgentColumn::Worktree,
+                AgentColumn::Git,
+                AgentColumn::Pr,
+                AgentColumn::Project,
+                AgentColumn::Time
+            ]
+        );
+    }
+
+    #[test]
+    fn agent_columns_drop_duplicates_and_allow_omitting() {
+        let config: Config =
+            serde_yaml::from_str("dashboard:\n  agent_columns: [title, title, status]\n")
+                .expect("config parses");
+        assert_eq!(
+            config.dashboard.agent_columns(),
+            vec![AgentColumn::Title, AgentColumn::Status]
+        );
+    }
+
+    #[test]
+    fn agent_columns_empty_list_falls_back_to_default() {
+        let config: Config =
+            serde_yaml::from_str("dashboard:\n  agent_columns: []\n").expect("config parses");
+        assert_eq!(config.dashboard.agent_columns(), DEFAULT_AGENT_COLUMNS);
+    }
+
+    #[test]
+    fn agent_columns_project_overrides_global() {
+        let global: Config = serde_yaml::from_str("dashboard:\n  agent_columns: [status, title]\n")
+            .expect("config parses");
+        let project: Config =
+            serde_yaml::from_str("dashboard:\n  agent_columns: [title, status]\n")
+                .expect("config parses");
+        assert_eq!(
+            global.merge(project).dashboard.agent_columns(),
+            vec![AgentColumn::Title, AgentColumn::Status]
+        );
+    }
+
+    #[test]
+    fn agent_columns_inherit_global_when_project_unset() {
+        let global: Config = serde_yaml::from_str("dashboard:\n  agent_columns: [status, title]\n")
+            .expect("config parses");
+        assert_eq!(
+            global.merge(Config::default()).dashboard.agent_columns(),
+            vec![AgentColumn::Status, AgentColumn::Title]
+        );
+    }
+
+    fn cfg(edit: impl FnOnce(&mut Config)) -> Config {
+        let mut config = Config::default();
+        edit(&mut config);
+        config
+    }
+
+    fn sandbox_cfg(edit: impl FnOnce(&mut SandboxConfig)) -> Config {
+        cfg(|config| edit(&mut config.sandbox))
+    }
+
+    fn lima_cfg(edit: impl FnOnce(&mut LimaConfig)) -> Config {
+        sandbox_cfg(|sandbox| edit(&mut sandbox.lima))
+    }
+
+    fn container_cfg(edit: impl FnOnce(&mut ContainerConfig)) -> Config {
+        sandbox_cfg(|sandbox| edit(&mut sandbox.container))
+    }
+
+    #[test]
+    fn frozen_source_bypasses_live_config_discovery() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join(".workmux.yaml"),
+            "status_icons:\n  working: hostile\n",
+        )
+        .unwrap();
+
+        let trusted = Config {
+            selected_agent: Some("trusted-agent".to_string()),
+            agent_type: Some("claude".to_string()),
+            status_icons: super::StatusIcons {
+                working: Some("trusted".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let snapshot =
+            crate::frozen_config::FrozenConfigGuard::capture_in(&trusted, None, root.path())
+                .unwrap();
+
+        let (loaded, location) = Config::load_with_location_from_sources(
+            root.path(),
+            Some("guest-agent"),
+            None,
+            Some(snapshot.path()),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(loaded.status_icons.working.as_deref(), Some("trusted"));
+        assert_eq!(loaded.selected_agent.as_deref(), Some("trusted-agent"));
+        assert_eq!(loaded.agent_type.as_deref(), Some("claude"));
+        assert!(location.is_none());
+    }
+
+    #[test]
+    fn frozen_source_rejects_config_override() {
+        let root = tempfile::tempdir().unwrap();
+        let snapshot = crate::frozen_config::FrozenConfigGuard::capture_in(
+            &Config::default(),
+            None,
+            root.path(),
+        )
+        .unwrap();
+        let override_path = root.path().join("other.yaml");
+        std::fs::write(&override_path, "{}").unwrap();
+
+        let error = Config::load_with_location_from_sources(
+            root.path(),
+            None,
+            Some(&override_path),
+            Some(snapshot.path()),
+            false,
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("cannot be combined"));
+    }
+
+    #[test]
+    fn frozen_source_rejects_guest_mode() {
+        let root = tempfile::tempdir().unwrap();
+        let snapshot = crate::frozen_config::FrozenConfigGuard::capture_in(
+            &Config::default(),
+            None,
+            root.path(),
+        )
+        .unwrap();
+
+        let error = Config::load_with_location_from_sources(
+            root.path(),
+            None,
+            None,
+            Some(snapshot.path()),
+            true,
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("only valid for host commands"));
+    }
+
+    #[test]
+    fn frozen_source_env_is_authoritative_in_child_process() {
+        const OUTPUT_ENV: &str = "WORKMUX_FROZEN_CONFIG_TEST_OUTPUT";
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join(".workmux.yaml"),
+            "status_icons:\n  working: hostile\n",
+        )
+        .unwrap();
+        let trusted = Config {
+            status_icons: super::StatusIcons {
+                working: Some("trusted".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let snapshot =
+            crate::frozen_config::FrozenConfigGuard::capture_in(&trusted, None, root.path())
+                .unwrap();
+        let output_path = root.path().join("loaded-icon");
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "config::tests::frozen_source_env_subprocess_helper",
+                "--nocapture",
+            ])
+            .env(crate::frozen_config::FROZEN_CONFIG_ENV, snapshot.path())
+            .env(OUTPUT_ENV, &output_path)
+            .env_remove("WM_SANDBOX_GUEST")
+            .current_dir(root.path())
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "child test failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(std::fs::read_to_string(output_path).unwrap(), "trusted");
+    }
+
+    #[test]
+    fn frozen_source_env_subprocess_helper() {
+        const OUTPUT_ENV: &str = "WORKMUX_FROZEN_CONFIG_TEST_OUTPUT";
+        let Some(output_path) = std::env::var_os(OUTPUT_ENV) else {
+            return;
+        };
+
+        let config = Config::load(None).unwrap();
+        std::fs::write(
+            output_path,
+            config
+                .status_icons
+                .working
+                .expect("working icon in snapshot"),
+        )
+        .unwrap();
+    }
+
+    fn sandbox_extra_mounts(paths: &[&str]) -> Config {
+        sandbox_cfg(|sandbox| {
+            sandbox.extra_mounts = Some(
+                paths
+                    .iter()
+                    .map(|path| ExtraMount::Path((*path).to_string()))
+                    .collect(),
+            );
+        })
+    }
+
+    fn sandbox_agent_config_dir(dir: &str) -> Config {
+        sandbox_cfg(|sandbox| sandbox.agent_config_dir = Some(dir.to_string()))
+    }
+
+    fn sandbox_network(policy: NetworkPolicy, domains: &[&str]) -> Config {
+        sandbox_cfg(|sandbox| {
+            sandbox.network = NetworkConfig {
+                policy: Some(policy),
+                allowed_domains: if domains.is_empty() {
+                    None
+                } else {
+                    Some(
+                        domains
+                            .iter()
+                            .map(|domain| AllowedDomainEntry::Plain((*domain).to_string()))
+                            .collect(),
+                    )
+                },
+            };
+        })
+    }
+
+    fn theme_cfg(edit: impl FnOnce(&mut super::ThemeConfig)) -> Config {
+        cfg(|config| edit(&mut config.theme))
+    }
+
+    fn pane(command: &str) -> PaneConfig {
+        PaneConfig {
+            command: Some(command.into()),
+            ..Default::default()
+        }
+    }
+
+    fn split_pane(command: &str) -> PaneConfig {
+        PaneConfig {
+            command: Some(command.into()),
+            split: Some(SplitDirection::Horizontal),
+            ..Default::default()
+        }
+    }
+
+    fn git_tempdir() -> TempDir {
+        let temp = TempDir::new().unwrap();
+        let mut command = std::process::Command::new("git");
+        test_support::clear_local_git_env(&mut command);
+        command
+            .args(["init"])
+            .current_dir(temp.path())
+            .output()
+            .unwrap();
+        temp
+    }
 
     #[test]
     fn merge_keep_parses_boolean_values() {
@@ -2972,6 +3611,83 @@ mod tests {
 
         let disabled: Config = serde_yaml::from_str("merge_keep: false").unwrap();
         assert_eq!(disabled.merge_keep, Some(false));
+    }
+
+    #[test]
+    fn window_placement_parses_values() {
+        let after_current: Config =
+            serde_yaml::from_str("window_placement: after_current").unwrap();
+        assert_eq!(
+            after_current.window_placement(),
+            WindowPlacement::AfterCurrent
+        );
+
+        let rightmost: Config = serde_yaml::from_str("window_placement: rightmost").unwrap();
+        assert_eq!(rightmost.window_placement(), WindowPlacement::Rightmost);
+    }
+
+    #[test]
+    fn missing_global_lists_expand_placeholder_to_empty() {
+        let project = Config {
+            post_create: Some(vec![
+                "post-before".to_string(),
+                "<global>".to_string(),
+                "post-after".to_string(),
+            ]),
+            pre_merge: Some(vec!["<global>".to_string()]),
+            pre_remove: Some(vec![
+                "remove-before".to_string(),
+                "<global>".to_string(),
+                "remove-after".to_string(),
+            ]),
+            files: FileConfig {
+                copy: Some(vec!["<global>".to_string()]),
+                symlink: Some(vec![
+                    "symlink-before".to_string(),
+                    "<global>".to_string(),
+                    "symlink-after".to_string(),
+                ]),
+            },
+            ..Default::default()
+        };
+
+        let merged = Config::default().merge(project);
+
+        assert_eq!(
+            merged.post_create,
+            Some(vec!["post-before".to_string(), "post-after".to_string()])
+        );
+        assert_eq!(merged.pre_merge, Some(vec![]));
+        assert_eq!(
+            merged.pre_remove,
+            Some(vec![
+                "remove-before".to_string(),
+                "remove-after".to_string()
+            ])
+        );
+        assert_eq!(merged.files.copy, Some(vec![]));
+        assert_eq!(
+            merged.files.symlink,
+            Some(vec![
+                "symlink-before".to_string(),
+                "symlink-after".to_string()
+            ])
+        );
+    }
+
+    #[test]
+    fn window_placement_project_overrides_global() {
+        let global = Config {
+            window_placement: Some(WindowPlacement::AfterCurrent),
+            ..Default::default()
+        };
+        let project = Config {
+            window_placement: Some(WindowPlacement::Rightmost),
+            ..Default::default()
+        };
+
+        let merged = global.merge(project);
+        assert_eq!(merged.window_placement(), WindowPlacement::Rightmost);
     }
 
     #[test]
@@ -3122,42 +3838,22 @@ sidebar:
     }
 
     #[test]
-    fn split_first_token_single_word() {
-        assert_eq!(split_first_token("claude"), Some(("claude", "")));
-    }
+    fn sidebar_dim_stale_defaults_true_and_merges_per_field() {
+        let default_config = Config::default();
+        assert!(default_config.sidebar.dim_stale());
 
-    #[test]
-    fn split_first_token_with_args() {
-        assert_eq!(
-            split_first_token("claude --verbose"),
-            Some(("claude", "--verbose"))
-        );
-    }
+        let global: Config = serde_yaml::from_str(
+            r#"
+sidebar:
+  dim_stale: false
+"#,
+        )
+        .unwrap();
+        let project: Config = serde_yaml::from_str("sidebar: {}\n").unwrap();
+        let merged = global.merge(project);
 
-    #[test]
-    fn split_first_token_multiple_spaces() {
-        assert_eq!(
-            split_first_token("claude   --verbose"),
-            Some(("claude", "  --verbose"))
-        );
-    }
-
-    #[test]
-    fn split_first_token_leading_whitespace() {
-        assert_eq!(
-            split_first_token("  claude --verbose"),
-            Some(("claude", "--verbose"))
-        );
-    }
-
-    #[test]
-    fn split_first_token_empty_string() {
-        assert_eq!(split_first_token(""), None);
-    }
-
-    #[test]
-    fn split_first_token_only_whitespace() {
-        assert_eq!(split_first_token("   "), None);
+        assert_eq!(merged.sidebar.dim_stale, Some(false));
+        assert!(!merged.sidebar.dim_stale());
     }
 
     #[test]
@@ -3219,15 +3915,18 @@ agents:
         let config: Config = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(config.agents.len(), 3);
         assert_eq!(
-            config.agents.get("cc-work").unwrap().command,
-            "claude --dangerously-skip-permissions"
+            config.agents.get("cc-work").unwrap().command.as_deref(),
+            Some("claude --dangerously-skip-permissions")
         );
         assert!(config.agents.get("cc-work").unwrap().agent_type.is_none());
         assert_eq!(
-            config.agents.get("cc-bedrock").unwrap().command,
-            "env -u CLAUDE_CODE_USE_BEDROCK claude"
+            config.agents.get("cc-bedrock").unwrap().command.as_deref(),
+            Some("env -u CLAUDE_CODE_USE_BEDROCK claude")
         );
-        assert_eq!(config.agents.get("cod").unwrap().command, "codex --yolo");
+        assert_eq!(
+            config.agents.get("cod").unwrap().command.as_deref(),
+            Some("codex --yolo")
+        );
     }
 
     #[test]
@@ -3242,11 +3941,61 @@ agents:
         let config: Config = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(config.agents.len(), 2);
         let smart = config.agents.get("cc-smart").unwrap();
-        assert_eq!(smart.command, "/path/to/smart-picker");
+        assert_eq!(smart.command.as_deref(), Some("/path/to/smart-picker"));
         assert_eq!(smart.agent_type.as_deref(), Some("claude"));
         let cod = config.agents.get("cod-plain").unwrap();
-        assert_eq!(cod.command, "codex");
+        assert_eq!(cod.command.as_deref(), Some("codex"));
         assert!(cod.agent_type.is_none());
+    }
+
+    #[test]
+    fn agents_deserialize_env_from_env() {
+        let yaml = r#"
+agents:
+  cc-deepseek:
+    type: claude
+    command: claude
+    env:
+      ANTHROPIC_AUTH_TOKEN:
+        from_env: DEEPSEEK_API_KEY
+      ANTHROPIC_BASE_URL: https://api.deepseek.com/anthropic
+"#;
+        let config: Config = serde_yaml::from_str(yaml).unwrap();
+        let entry = config.agents.get("cc-deepseek").unwrap();
+        assert_eq!(
+            entry.env.get("ANTHROPIC_AUTH_TOKEN"),
+            Some(&AgentEnvValue::FromEnv {
+                from_env: "DEEPSEEK_API_KEY".to_string(),
+            })
+        );
+        assert_eq!(
+            entry.env.get("ANTHROPIC_BASE_URL"),
+            Some(&AgentEnvValue::Literal(
+                "https://api.deepseek.com/anthropic".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn agents_reject_invalid_env_names() {
+        let bad_key = r#"
+agents:
+  cc-bad:
+    type: claude
+    env:
+      BAD-NAME: value
+"#;
+        assert!(serde_yaml::from_str::<Config>(bad_key).is_err());
+
+        let bad_from_env = r#"
+agents:
+  cc-bad:
+    type: claude
+    env:
+      TOKEN:
+        from_env: BAD-NAME
+"#;
+        assert!(serde_yaml::from_str::<Config>(bad_from_env).is_err());
     }
 
     #[test]
@@ -3258,19 +4007,11 @@ agents:
 
     use super::find_project_config;
     use std::fs;
-    use tempfile::TempDir;
 
     #[test]
     fn find_project_config_from_subdir() {
-        let temp = TempDir::new().unwrap();
+        let temp = git_tempdir();
         let root = temp.path();
-
-        // Initialize git repo
-        std::process::Command::new("git")
-            .args(["init"])
-            .current_dir(root)
-            .output()
-            .unwrap();
 
         // Create nested structure: root/backend/.workmux.yaml
         let backend = root.join("backend");
@@ -3285,21 +4026,16 @@ agents:
         let result = find_project_config(&src).unwrap();
         assert!(result.is_some());
         let loc = result.unwrap();
-        assert!(loc.config_path.ends_with("backend/.workmux.yaml"));
+        let backend_config = backend.join(".workmux.yaml").canonicalize().unwrap();
+        assert_eq!(loc.config_path, backend_config);
+        assert_eq!(loc.config_dir, backend.canonicalize().unwrap());
         assert_eq!(loc.rel_dir, std::path::PathBuf::from("backend"));
     }
 
     #[test]
     fn find_project_config_nearest_wins() {
-        let temp = TempDir::new().unwrap();
+        let temp = git_tempdir();
         let root = temp.path();
-
-        // Initialize git repo
-        std::process::Command::new("git")
-            .args(["init"])
-            .current_dir(root)
-            .output()
-            .unwrap();
 
         // Create root config
         fs::write(root.join(".workmux.yaml"), "agent: root").unwrap();
@@ -3313,7 +4049,9 @@ agents:
         let result = find_project_config(&backend).unwrap();
         assert!(result.is_some());
         let loc = result.unwrap();
-        assert!(loc.config_path.ends_with("backend/.workmux.yaml"));
+        let backend_config = backend.join(".workmux.yaml").canonicalize().unwrap();
+        assert_eq!(loc.config_path, backend_config);
+        assert_eq!(loc.config_dir, backend.canonicalize().unwrap());
     }
 
     #[test]
@@ -3384,72 +4122,24 @@ agents:
 
     #[test]
     fn sandbox_provision_merge_override() {
-        let global = Config {
-            sandbox: SandboxConfig {
-                lima: LimaConfig {
-                    provision: Some("echo global".to_string()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let project = Config {
-            sandbox: SandboxConfig {
-                lima: LimaConfig {
-                    provision: Some("echo project".to_string()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
+        let global = lima_cfg(|lima| lima.provision = Some("echo global".into()));
+        let project = lima_cfg(|lima| lima.provision = Some("echo project".into()));
         let merged = global.merge(project);
         assert_eq!(merged.sandbox.lima.provision_script(), Some("echo project"));
     }
 
     #[test]
     fn sandbox_provision_merge_fallback() {
-        let global = Config {
-            sandbox: SandboxConfig {
-                lima: LimaConfig {
-                    provision: Some("echo global".to_string()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let global = lima_cfg(|lima| lima.provision = Some("echo global".into()));
         let project = Config::default();
-
         let merged = global.merge(project);
         assert_eq!(merged.sandbox.lima.provision_script(), Some("echo global"));
     }
 
     #[test]
     fn sandbox_provision_empty_disables_global() {
-        let global = Config {
-            sandbox: SandboxConfig {
-                lima: LimaConfig {
-                    provision: Some("echo global".to_string()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let project = Config {
-            sandbox: SandboxConfig {
-                lima: LimaConfig {
-                    provision: Some("".to_string()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
+        let global = lima_cfg(|lima| lima.provision = Some("echo global".into()));
+        let project = lima_cfg(|lima| lima.provision = Some("".into()));
         let merged = global.merge(project);
         // Empty string wins over global (project explicitly set it)
         assert_eq!(merged.sandbox.lima.provision, Some("".to_string()));
@@ -3465,45 +4155,16 @@ agents:
 
     #[test]
     fn sandbox_skip_default_provision_merge() {
-        let global = Config {
-            sandbox: SandboxConfig {
-                lima: LimaConfig {
-                    skip_default_provision: Some(true),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let global = lima_cfg(|lima| lima.skip_default_provision = Some(true));
         let project = Config::default();
-
         let merged = global.merge(project);
         assert!(merged.sandbox.lima.skip_default_provision());
     }
 
     #[test]
     fn sandbox_skip_default_provision_project_overrides() {
-        let global = Config {
-            sandbox: SandboxConfig {
-                lima: LimaConfig {
-                    skip_default_provision: Some(true),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let project = Config {
-            sandbox: SandboxConfig {
-                lima: LimaConfig {
-                    skip_default_provision: Some(false),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
+        let global = lima_cfg(|lima| lima.skip_default_provision = Some(true));
+        let project = lima_cfg(|lima| lima.skip_default_provision = Some(false));
         let merged = global.merge(project);
         assert!(!merged.sandbox.lima.skip_default_provision());
     }
@@ -3590,21 +4251,12 @@ agents:
     #[test]
     fn test_sandbox_host_commands_global_only() {
         // Project config is ignored -- only global matters
-        let global = Config {
-            sandbox: SandboxConfig {
-                host_commands: Some(vec!["just".to_string(), "cargo".to_string()]),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let project = Config {
-            sandbox: SandboxConfig {
-                host_commands: Some(vec!["npm".to_string()]),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
+        let global = sandbox_cfg(|sandbox| {
+            sandbox.host_commands = Some(vec!["just".into(), "cargo".into()]);
+        });
+        let project = sandbox_cfg(|sandbox| {
+            sandbox.host_commands = Some(vec!["npm".into()]);
+        });
         let merged = global.merge(project);
         assert_eq!(
             merged.sandbox.host_commands(),
@@ -3615,31 +4267,72 @@ agents:
     #[test]
     fn test_sandbox_host_commands_project_ignored_when_no_global() {
         let global = Config::default(); // no host_commands
-        let project = Config {
-            sandbox: SandboxConfig {
-                host_commands: Some(vec!["rm".to_string()]),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
+        let project = sandbox_cfg(|sandbox| sandbox.host_commands = Some(vec!["rm".into()]));
         let merged = global.merge(project);
         assert!(merged.sandbox.host_commands().is_empty());
     }
 
     #[test]
     fn test_sandbox_host_commands_uses_global() {
-        let global = Config {
-            sandbox: SandboxConfig {
-                host_commands: Some(vec!["just".to_string()]),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let global = sandbox_cfg(|sandbox| sandbox.host_commands = Some(vec!["just".into()]));
         let project = Config::default();
-
         let merged = global.merge(project);
         assert_eq!(merged.sandbox.host_commands(), &["just".to_string()]);
+    }
+
+    #[test]
+    fn container_oci_runtime_is_global_only() {
+        // oci_runtime changes the isolation boundary, so a project .workmux.yaml
+        // must not be able to override the global value.
+        let global = container_cfg(|c| c.oci_runtime = Some("kata".into()));
+        let project = container_cfg(|c| c.oci_runtime = Some("runc".into()));
+        let merged = global.merge(project);
+        assert_eq!(merged.sandbox.container.oci_runtime(), Some("kata"));
+    }
+
+    #[test]
+    fn container_cap_add_and_security_opt_are_global_only() {
+        // Capabilities / security options relax confinement, so a project
+        // .workmux.yaml must not be able to override the global values.
+        let global = container_cfg(|c| {
+            c.cap_add = Some(vec!["ALL".into()]);
+            c.security_opt = Some(vec!["seccomp=unconfined".into()]);
+        });
+        let project = container_cfg(|c| {
+            c.cap_add = Some(vec!["NET_ADMIN".into()]);
+            c.security_opt = Some(vec!["seccomp=default".into()]);
+        });
+        let merged = global.merge(project);
+        assert_eq!(merged.sandbox.container.cap_add(), &["ALL".to_string()]);
+        assert_eq!(
+            merged.sandbox.container.security_opt(),
+            &["seccomp=unconfined".to_string()]
+        );
+    }
+
+    #[test]
+    fn container_cap_add_project_ignored_when_no_global() {
+        let global = Config::default();
+        let project = container_cfg(|c| c.cap_add = Some(vec!["ALL".into()]));
+        let merged = global.merge(project);
+        assert!(merged.sandbox.container.cap_add().is_empty());
+        assert!(merged.sandbox.container.security_opt().is_empty());
+    }
+
+    #[test]
+    fn container_oci_runtime_project_ignored_when_no_global() {
+        let global = Config::default();
+        let project = container_cfg(|c| c.oci_runtime = Some("kata".into()));
+        let merged = global.merge(project);
+        assert_eq!(merged.sandbox.container.oci_runtime(), None);
+    }
+
+    #[test]
+    fn container_oci_runtime_uses_global() {
+        let global = container_cfg(|c| c.oci_runtime = Some("kata".into()));
+        let project = Config::default();
+        let merged = global.merge(project);
+        assert_eq!(merged.sandbox.container.oci_runtime(), Some("kata"));
     }
 
     #[test]
@@ -3650,22 +4343,13 @@ agents:
 
     #[test]
     fn test_allow_unsandboxed_host_exec_global_only() {
-        let global = Config {
-            sandbox: SandboxConfig {
-                dangerously_allow_unsandboxed_host_exec: Some(true),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let global = sandbox_cfg(|sandbox| {
+            sandbox.dangerously_allow_unsandboxed_host_exec = Some(true);
+        });
         // Project tries to set it -- should be ignored
-        let project = Config {
-            sandbox: SandboxConfig {
-                dangerously_allow_unsandboxed_host_exec: Some(false),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
+        let project = sandbox_cfg(|sandbox| {
+            sandbox.dangerously_allow_unsandboxed_host_exec = Some(false);
+        });
         let merged = global.merge(project);
         assert!(merged.sandbox.allow_unsandboxed_host_exec());
     }
@@ -3673,14 +4357,9 @@ agents:
     #[test]
     fn test_allow_unsandboxed_host_exec_not_set_in_project() {
         let global = Config::default();
-        let project = Config {
-            sandbox: SandboxConfig {
-                dangerously_allow_unsandboxed_host_exec: Some(true),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
+        let project = sandbox_cfg(|sandbox| {
+            sandbox.dangerously_allow_unsandboxed_host_exec = Some(true);
+        });
         let merged = global.merge(project);
         // Project value should be ignored
         assert!(!merged.sandbox.allow_unsandboxed_host_exec());
@@ -3689,21 +4368,8 @@ agents:
     #[test]
     fn test_sandbox_rpc_host_global_only() {
         // Project config is ignored -- only global matters
-        let global = Config {
-            sandbox: SandboxConfig {
-                rpc_host: Some("trusted.host".to_string()),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let project = Config {
-            sandbox: SandboxConfig {
-                rpc_host: Some("evil.attacker.com".to_string()),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
+        let global = sandbox_cfg(|sandbox| sandbox.rpc_host = Some("trusted.host".into()));
+        let project = sandbox_cfg(|sandbox| sandbox.rpc_host = Some("evil.attacker.com".into()));
         let merged = global.merge(project);
         assert_eq!(merged.sandbox.rpc_host, Some("trusted.host".to_string()));
     }
@@ -3711,50 +4377,23 @@ agents:
     #[test]
     fn test_sandbox_rpc_host_project_ignored_when_no_global() {
         let global = Config::default(); // no rpc_host
-        let project = Config {
-            sandbox: SandboxConfig {
-                rpc_host: Some("evil.attacker.com".to_string()),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
+        let project = sandbox_cfg(|sandbox| sandbox.rpc_host = Some("evil.attacker.com".into()));
         let merged = global.merge(project);
         assert!(merged.sandbox.rpc_host.is_none());
     }
 
     #[test]
     fn test_sandbox_rpc_host_uses_global() {
-        let global = Config {
-            sandbox: SandboxConfig {
-                rpc_host: Some("custom.host".to_string()),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let global = sandbox_cfg(|sandbox| sandbox.rpc_host = Some("custom.host".into()));
         let project = Config::default();
-
         let merged = global.merge(project);
         assert_eq!(merged.sandbox.rpc_host, Some("custom.host".to_string()));
     }
 
     #[test]
     fn test_sandbox_image_project_overrides_global() {
-        let global = Config {
-            sandbox: SandboxConfig {
-                image: Some("global:latest".to_string()),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let project = Config {
-            sandbox: SandboxConfig {
-                image: Some("custom:latest".to_string()),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
+        let global = sandbox_cfg(|sandbox| sandbox.image = Some("global:latest".into()));
+        let project = sandbox_cfg(|sandbox| sandbox.image = Some("custom:latest".into()));
         let merged = global.merge(project);
         assert_eq!(merged.sandbox.image, Some("custom:latest".to_string()));
     }
@@ -3762,29 +4401,15 @@ agents:
     #[test]
     fn test_sandbox_image_project_used_when_no_global() {
         let global = Config::default();
-        let project = Config {
-            sandbox: SandboxConfig {
-                image: Some("custom:latest".to_string()),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
+        let project = sandbox_cfg(|sandbox| sandbox.image = Some("custom:latest".into()));
         let merged = global.merge(project);
         assert_eq!(merged.sandbox.image, Some("custom:latest".to_string()));
     }
 
     #[test]
     fn test_sandbox_image_falls_back_to_global() {
-        let global = Config {
-            sandbox: SandboxConfig {
-                image: Some("global:latest".to_string()),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let global = sandbox_cfg(|sandbox| sandbox.image = Some("global:latest".into()));
         let project = Config::default();
-
         let merged = global.merge(project);
         assert_eq!(merged.sandbox.image, Some("global:latest".to_string()));
     }
@@ -3809,27 +4434,12 @@ agents:
         // Security: excluded_files is global-only. A project config (.workmux.yaml)
         // MUST NOT be able to weaken or replace the global list; otherwise a
         // malicious repo could delete user-level secret protections.
-        let global = Config {
-            sandbox: SandboxConfig {
-                container: ContainerConfig {
-                    excluded_files: Some(vec![".env".into()]),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let project = Config {
-            sandbox: SandboxConfig {
-                container: ContainerConfig {
-                    excluded_files: Some(vec![".env.production".into()]),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
+        let global = container_cfg(|container| {
+            container.excluded_files = Some(vec![".env".into()]);
+        });
+        let project = container_cfg(|container| {
+            container.excluded_files = Some(vec![".env.production".into()]);
+        });
         let merged = global.merge(project);
         assert_eq!(
             merged.sandbox.container.excluded_files,
@@ -3842,33 +4452,18 @@ agents:
         // A project that sets excluded_files without any global list must NOT
         // take effect -- project config can never set this field.
         let global = Config::default();
-        let project = Config {
-            sandbox: SandboxConfig {
-                container: ContainerConfig {
-                    excluded_files: Some(vec![".env".into()]),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
+        let project = container_cfg(|container| {
+            container.excluded_files = Some(vec![".env".into()]);
+        });
         let merged = global.merge(project);
         assert_eq!(merged.sandbox.container.excluded_files, None);
     }
 
     #[test]
     fn test_excluded_files_merge_inherits_global() {
-        let global = Config {
-            sandbox: SandboxConfig {
-                container: ContainerConfig {
-                    excluded_files: Some(vec![".env".into()]),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let global = container_cfg(|container| {
+            container.excluded_files = Some(vec![".env".into()]);
+        });
         let merged = global.merge(Config::default());
         assert_eq!(
             merged.sandbox.container.excluded_files,
@@ -3879,21 +4474,12 @@ agents:
     #[test]
     fn test_sandbox_env_passthrough_global_only() {
         // Project config is ignored -- only global matters
-        let global = Config {
-            sandbox: SandboxConfig {
-                env_passthrough: Some(vec!["GITHUB_TOKEN".to_string()]),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let project = Config {
-            sandbox: SandboxConfig {
-                env_passthrough: Some(vec!["AWS_SECRET_ACCESS_KEY".to_string()]),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
+        let global = sandbox_cfg(|sandbox| {
+            sandbox.env_passthrough = Some(vec!["GITHUB_TOKEN".into()]);
+        });
+        let project = sandbox_cfg(|sandbox| {
+            sandbox.env_passthrough = Some(vec!["AWS_SECRET_ACCESS_KEY".into()]);
+        });
         let merged = global.merge(project);
         assert_eq!(
             merged.sandbox.env_passthrough,
@@ -3904,29 +4490,19 @@ agents:
     #[test]
     fn test_sandbox_env_passthrough_project_ignored_when_no_global() {
         let global = Config::default();
-        let project = Config {
-            sandbox: SandboxConfig {
-                env_passthrough: Some(vec!["AWS_SECRET_ACCESS_KEY".to_string()]),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
+        let project = sandbox_cfg(|sandbox| {
+            sandbox.env_passthrough = Some(vec!["AWS_SECRET_ACCESS_KEY".into()]);
+        });
         let merged = global.merge(project);
         assert!(merged.sandbox.env_passthrough.is_none());
     }
 
     #[test]
     fn test_sandbox_env_passthrough_uses_global() {
-        let global = Config {
-            sandbox: SandboxConfig {
-                env_passthrough: Some(vec!["GITHUB_TOKEN".to_string()]),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let global = sandbox_cfg(|sandbox| {
+            sandbox.env_passthrough = Some(vec!["GITHUB_TOKEN".into()]);
+        });
         let project = Config::default();
-
         let merged = global.merge(project);
         assert_eq!(
             merged.sandbox.env_passthrough,
@@ -3937,27 +4513,12 @@ agents:
     #[test]
     fn sandbox_env_global_only() {
         // Project config is ignored -- only global matters
-        let global = Config {
-            sandbox: SandboxConfig {
-                env: Some(HashMap::from([(
-                    "GH_TOKEN".to_string(),
-                    "global_token".to_string(),
-                )])),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let project = Config {
-            sandbox: SandboxConfig {
-                env: Some(HashMap::from([(
-                    "GH_TOKEN".to_string(),
-                    "project_token".to_string(),
-                )])),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
+        let global = sandbox_cfg(|sandbox| {
+            sandbox.env = Some(HashMap::from([("GH_TOKEN".into(), "global_token".into())]));
+        });
+        let project = sandbox_cfg(|sandbox| {
+            sandbox.env = Some(HashMap::from([("GH_TOKEN".into(), "project_token".into())]));
+        });
         let merged = global.merge(project);
         let env = merged.sandbox.env.unwrap();
         assert_eq!(env.get("GH_TOKEN").unwrap(), "global_token");
@@ -3966,35 +4527,19 @@ agents:
     #[test]
     fn sandbox_env_project_ignored_when_no_global() {
         let global = Config::default();
-        let project = Config {
-            sandbox: SandboxConfig {
-                env: Some(HashMap::from([(
-                    "GH_TOKEN".to_string(),
-                    "project_token".to_string(),
-                )])),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
+        let project = sandbox_cfg(|sandbox| {
+            sandbox.env = Some(HashMap::from([("GH_TOKEN".into(), "project_token".into())]));
+        });
         let merged = global.merge(project);
         assert!(merged.sandbox.env.is_none());
     }
 
     #[test]
     fn sandbox_env_uses_global() {
-        let global = Config {
-            sandbox: SandboxConfig {
-                env: Some(HashMap::from([(
-                    "GH_TOKEN".to_string(),
-                    "global_token".to_string(),
-                )])),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let global = sandbox_cfg(|sandbox| {
+            sandbox.env = Some(HashMap::from([("GH_TOKEN".into(), "global_token".into())]));
+        });
         let project = Config::default();
-
         let merged = global.merge(project);
         let env = merged.sandbox.env.unwrap();
         assert_eq!(env.get("GH_TOKEN").unwrap(), "global_token");
@@ -4101,20 +4646,8 @@ extra_mounts:
     #[test]
     fn test_extra_mounts_global_only() {
         // Project config is ignored -- only global matters
-        let global = Config {
-            sandbox: SandboxConfig {
-                extra_mounts: Some(vec![ExtraMount::Path("/global/path".to_string())]),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let project = Config {
-            sandbox: SandboxConfig {
-                extra_mounts: Some(vec![ExtraMount::Path("/project/path".to_string())]),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let global = sandbox_extra_mounts(&["/global/path"]);
+        let project = sandbox_extra_mounts(&["/project/path"]);
 
         let merged = global.merge(project);
         assert_eq!(merged.sandbox.extra_mounts().len(), 1);
@@ -4125,13 +4658,7 @@ extra_mounts:
     #[test]
     fn test_extra_mounts_project_ignored_when_no_global() {
         let global = Config::default(); // no extra_mounts
-        let project = Config {
-            sandbox: SandboxConfig {
-                extra_mounts: Some(vec![ExtraMount::Path("/project/path".to_string())]),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let project = sandbox_extra_mounts(&["/project/path"]);
 
         let merged = global.merge(project);
         assert!(merged.sandbox.extra_mounts().is_empty());
@@ -4139,13 +4666,7 @@ extra_mounts:
 
     #[test]
     fn test_extra_mounts_uses_global() {
-        let global = Config {
-            sandbox: SandboxConfig {
-                extra_mounts: Some(vec![ExtraMount::Path("/global/path".to_string())]),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let global = sandbox_extra_mounts(&["/global/path"]);
         let project = Config::default();
 
         let merged = global.merge(project);
@@ -4179,9 +4700,31 @@ extra_mounts:
     #[test]
     fn test_resolved_agent_config_dir_default() {
         let config = SandboxConfig::default();
-        let dir = config.resolved_agent_config_dir("claude").unwrap();
+        let dir = config
+            .resolved_agent_config_dir_with_env("claude", |_| None)
+            .unwrap();
         let home = home::home_dir().unwrap();
         assert_eq!(dir, home.join(".claude"));
+        let dir = config
+            .resolved_agent_config_dir_with_env("agy", |_| None)
+            .unwrap();
+        assert_eq!(dir, home.join(".gemini/antigravity-cli"));
+        let dir = config
+            .resolved_agent_config_dir_with_env("omp", |_| None)
+            .unwrap();
+        assert_eq!(dir, home.join(".omp/agent"));
+    }
+
+    #[test]
+    fn test_resolved_agent_config_dir_omp_with_pi_config_dir() {
+        let config = SandboxConfig::default();
+        let dir = config
+            .resolved_agent_config_dir_with_env("omp", |key| {
+                (key == "PI_CONFIG_DIR").then(|| std::ffi::OsString::from("custom-omp"))
+            })
+            .unwrap();
+        let home = home::home_dir().unwrap();
+        assert_eq!(dir, home.join("custom-omp/agent"));
     }
 
     #[test]
@@ -4203,20 +4746,8 @@ extra_mounts:
 
     #[test]
     fn test_agent_config_dir_global_only() {
-        let global = Config {
-            sandbox: SandboxConfig {
-                agent_config_dir: Some("~/global/{agent}".to_string()),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let project = Config {
-            sandbox: SandboxConfig {
-                agent_config_dir: Some("~/project/{agent}".to_string()),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let global = sandbox_agent_config_dir("~/global/{agent}");
+        let project = sandbox_agent_config_dir("~/project/{agent}");
         let merged = global.merge(project);
         assert_eq!(
             merged.sandbox.agent_config_dir,
@@ -4227,13 +4758,7 @@ extra_mounts:
     #[test]
     fn test_agent_config_dir_project_ignored_when_no_global() {
         let global = Config::default();
-        let project = Config {
-            sandbox: SandboxConfig {
-                agent_config_dir: Some("~/project/{agent}".to_string()),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let project = sandbox_agent_config_dir("~/project/{agent}");
         let merged = global.merge(project);
         assert!(merged.sandbox.agent_config_dir.is_none());
     }
@@ -4285,6 +4810,7 @@ container:
     fn sandbox_lima_config_merge() {
         let global = LimaConfig {
             isolation: Some(super::IsolationLevel::Shared),
+            accept_reduced_git_metadata_isolation: Some(true),
             cpus: Some(4),
             memory: Some("4GiB".to_string()),
             ..Default::default()
@@ -4302,6 +4828,17 @@ container:
         // Global fallback
         assert_eq!(merged.isolation(), super::IsolationLevel::Shared);
         assert_eq!(merged.memory(), "4GiB");
+        assert!(merged.accepts_reduced_git_metadata_isolation());
+    }
+
+    #[test]
+    fn lima_reduced_git_metadata_acceptance_defaults_to_false() {
+        let default = LimaConfig::default();
+        assert!(!default.accepts_reduced_git_metadata_isolation());
+
+        let accepted: LimaConfig =
+            serde_yaml::from_str("accept_reduced_git_metadata_isolation: true\n").unwrap();
+        assert!(accepted.accepts_reduced_git_metadata_isolation());
     }
 
     #[test]
@@ -4349,28 +4886,8 @@ container:
 
     #[test]
     fn network_config_global_only() {
-        let global = Config {
-            sandbox: SandboxConfig {
-                network: NetworkConfig {
-                    policy: Some(NetworkPolicy::Deny),
-                    allowed_domains: Some(vec![AllowedDomainEntry::Plain(
-                        "api.anthropic.com".to_string(),
-                    )]),
-                },
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let project = Config {
-            sandbox: SandboxConfig {
-                network: NetworkConfig {
-                    policy: Some(NetworkPolicy::Allow),
-                    allowed_domains: Some(vec![AllowedDomainEntry::Plain("evil.com".to_string())]),
-                },
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let global = sandbox_network(NetworkPolicy::Deny, &["api.anthropic.com"]);
+        let project = sandbox_network(NetworkPolicy::Allow, &["evil.com"]);
 
         let merged = global.merge(project);
         // Global value should win
@@ -4384,16 +4901,7 @@ container:
     #[test]
     fn network_config_project_ignored_when_no_global() {
         let global = Config::default();
-        let project = Config {
-            sandbox: SandboxConfig {
-                network: NetworkConfig {
-                    policy: Some(NetworkPolicy::Deny),
-                    allowed_domains: Some(vec![AllowedDomainEntry::Plain("evil.com".to_string())]),
-                },
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let project = sandbox_network(NetworkPolicy::Deny, &["evil.com"]);
 
         let merged = global.merge(project);
         assert_eq!(merged.sandbox.network.policy(), NetworkPolicy::Allow);
@@ -4402,18 +4910,7 @@ container:
 
     #[test]
     fn network_config_uses_global() {
-        let global = Config {
-            sandbox: SandboxConfig {
-                network: NetworkConfig {
-                    policy: Some(NetworkPolicy::Deny),
-                    allowed_domains: Some(vec![AllowedDomainEntry::Plain(
-                        "github.com".to_string(),
-                    )]),
-                },
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let global = sandbox_network(NetworkPolicy::Deny, &["github.com"]);
         let project = Config::default();
 
         let merged = global.merge(project);
@@ -5216,15 +5713,10 @@ layouts:
             LayoutConfig {
                 panes: vec![
                     PaneConfig {
-                        command: Some("<agent:claude>".into()),
                         focus: true,
-                        ..Default::default()
+                        ..pane("<agent:claude>")
                     },
-                    PaneConfig {
-                        command: Some("vim".into()),
-                        split: Some(SplitDirection::Horizontal),
-                        ..Default::default()
-                    },
+                    split_pane("vim"),
                 ],
             },
         );
@@ -5235,15 +5727,12 @@ layouts:
     fn validate_panes_multiple_zoom_fails() {
         let panes = vec![
             PaneConfig {
-                command: Some("vim".to_string()),
                 zoom: true,
-                ..Default::default()
+                ..pane("vim")
             },
             PaneConfig {
-                command: Some("echo hi".to_string()),
-                split: Some(SplitDirection::Horizontal),
                 zoom: true,
-                ..Default::default()
+                ..split_pane("echo hi")
             },
         ];
         let err = super::validate_panes_config(&panes).unwrap_err();
@@ -5254,17 +5743,80 @@ layouts:
     fn validate_panes_single_zoom_ok() {
         let panes = vec![
             PaneConfig {
-                command: Some("vim".to_string()),
                 zoom: true,
-                ..Default::default()
+                ..pane("vim")
             },
+            split_pane("echo hi"),
+        ];
+        assert!(super::validate_panes_config(&panes).is_ok());
+    }
+
+    #[test]
+    fn validate_panes_stacked_split_ok() {
+        let panes = vec![
+            pane("vim"),
             PaneConfig {
-                command: Some("echo hi".to_string()),
-                split: Some(SplitDirection::Horizontal),
+                command: Some("tail -f app.log".into()),
+                split: Some(SplitDirection::Stacked),
                 ..Default::default()
             },
         ];
         assert!(super::validate_panes_config(&panes).is_ok());
+    }
+
+    #[test]
+    fn validate_panes_stacked_split_rejects_size() {
+        let panes = vec![
+            pane("vim"),
+            PaneConfig {
+                command: Some("tail -f app.log".into()),
+                split: Some(SplitDirection::Stacked),
+                size: Some(10),
+                ..Default::default()
+            },
+        ];
+        let err = super::validate_panes_config(&panes).unwrap_err();
+        assert!(err.to_string().contains("split: stacked"));
+    }
+
+    #[test]
+    fn validate_panes_empty_name_fails() {
+        let panes = vec![PaneConfig {
+            name: Some("  ".into()),
+            ..pane("vim")
+        }];
+
+        let err = super::validate_panes_config(&panes).unwrap_err();
+        assert!(err.to_string().contains("empty 'name'"));
+    }
+
+    #[test]
+    fn stacked_split_deserializes_from_yaml() {
+        let yaml = r#"
+panes:
+  - command: vim
+  - command: tail -f app.log
+    split: stacked
+"#;
+        let config: super::Config = serde_yaml::from_str(yaml).unwrap();
+        let panes = config.panes.unwrap();
+        assert_eq!(panes[1].split, Some(SplitDirection::Stacked));
+    }
+
+    #[test]
+    fn pane_name_deserializes_from_yaml() {
+        let yaml = r#"
+panes:
+  - command: vim
+    name: editor
+  - command: tail -f app.log
+    name: logs
+    split: horizontal
+"#;
+        let config: super::Config = serde_yaml::from_str(yaml).unwrap();
+        let panes = config.panes.unwrap();
+        assert_eq!(panes[0].name.as_deref(), Some("editor"));
+        assert_eq!(panes[1].name.as_deref(), Some("logs"));
     }
 
     #[test]
@@ -5433,28 +5985,18 @@ theme:
 
     #[test]
     fn theme_config_merge_custom_project_wins() {
-        let global = Config {
-            theme: super::ThemeConfig {
-                scheme: super::ThemeScheme::Default,
-                mode: None,
-                custom: Some(super::CustomThemeColors {
-                    accent: Some("#111111".to_string()),
-                    ..Default::default()
-                }),
-            },
-            ..Default::default()
-        };
-        let project = Config {
-            theme: super::ThemeConfig {
-                scheme: super::ThemeScheme::Default,
-                mode: None,
-                custom: Some(super::CustomThemeColors {
-                    accent: Some("#222222".to_string()),
-                    ..Default::default()
-                }),
-            },
-            ..Default::default()
-        };
+        let global = theme_cfg(|theme| {
+            theme.custom = Some(super::CustomThemeColors {
+                accent: Some("#111111".into()),
+                ..Default::default()
+            });
+        });
+        let project = theme_cfg(|theme| {
+            theme.custom = Some(super::CustomThemeColors {
+                accent: Some("#222222".into()),
+                ..Default::default()
+            });
+        });
         let merged = global.merge(project);
         assert_eq!(
             merged.theme.custom.unwrap().accent,
@@ -5464,17 +6006,12 @@ theme:
 
     #[test]
     fn theme_config_merge_custom_falls_back_to_global() {
-        let global = Config {
-            theme: super::ThemeConfig {
-                scheme: super::ThemeScheme::Default,
-                mode: None,
-                custom: Some(super::CustomThemeColors {
-                    accent: Some("#111111".to_string()),
-                    ..Default::default()
-                }),
-            },
-            ..Default::default()
-        };
+        let global = theme_cfg(|theme| {
+            theme.custom = Some(super::CustomThemeColors {
+                accent: Some("#111111".into()),
+                ..Default::default()
+            });
+        });
         let project = Config::default();
         let merged = global.merge(project);
         assert_eq!(

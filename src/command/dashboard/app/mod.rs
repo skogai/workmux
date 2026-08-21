@@ -11,6 +11,7 @@ mod worktrees;
 pub use types::*;
 
 use anyhow::Result;
+use ratatui::layout::Rect;
 use ratatui::widgets::TableState;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -20,11 +21,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
 use crate::git::{self, GitStatus};
-use crate::github::PrSummary;
+use crate::github::{CheckSummary, PrSummary};
 use crate::multiplexer::{AgentPane, Multiplexer};
 use crate::state::StateStore;
 use crate::workflow::types::WorktreeInfo;
 
+use super::keymap::Context;
 use super::ui::theme::ThemePalette;
 
 const PR_FETCH_INTERVAL: Duration = Duration::from_secs(30);
@@ -35,6 +37,8 @@ use super::sort::{SortMode, WorktreeSortMode};
 
 /// App state for the TUI
 pub struct App {
+    /// Terminal area used to route mouse coordinates against the rendered frame.
+    pub terminal_area: Rect,
     /// The multiplexer backend
     pub mux: Arc<dyn Multiplexer>,
     pub agents: Vec<AgentPane>,
@@ -72,6 +76,8 @@ pub struct App {
     pub is_git_fetching: Arc<AtomicBool>,
     /// PR info indexed by repo root, then branch name
     pr_statuses: HashMap<PathBuf, HashMap<String, PrSummary>>,
+    /// GitHub check info indexed by repo root, then branch name
+    check_statuses: HashMap<PathBuf, HashMap<String, CheckSummary>>,
     /// Last PR fetch time
     last_pr_fetch: std::time::Instant,
     /// Flag to prevent concurrent PR fetches
@@ -154,6 +160,10 @@ pub struct App {
     pub interrupted_pane_ids: std::collections::HashSet<String>,
     /// Pending command palette state (shown in command palette modal)
     pub pending_command_palette: Option<CommandPaletteState>,
+    /// Context actions opened for an agent or worktree row.
+    pub pending_row_context: Option<RowContextMenu>,
+    /// Last selected row click used to recognize double-click activation.
+    pub last_mouse_row_click: Option<MouseRowClick>,
 }
 
 impl App {
@@ -194,13 +204,15 @@ impl App {
         } else {
             ScopeMode::load()
         };
-        let launch_session = mux.current_session();
+        let launch_session = mux.client_session();
         let git_statuses = git::load_status_cache();
         let pr_statuses = crate::github::load_pr_cache();
+        let check_statuses = crate::github::load_check_cache();
         let hide_stale = load_hide_stale();
         let last_pane_id = load_last_pane_id();
 
         let mut app = Self {
+            terminal_area: Rect::default(),
             mux,
             agents: Vec::new(),
             all_agents: Vec::new(),
@@ -224,6 +236,7 @@ impl App {
             last_git_fetch: std::time::Instant::now() - Duration::from_secs(60),
             is_git_fetching: Arc::new(AtomicBool::new(false)),
             pr_statuses,
+            check_statuses,
             // Set to past to trigger immediate fetch on first refresh
             last_pr_fetch: std::time::Instant::now() - PR_FETCH_INTERVAL,
             is_pr_fetching: Arc::new(AtomicBool::new(false)),
@@ -266,6 +279,8 @@ impl App {
             show_sidebar_tip: crate::tips::should_show_sidebar_tip(),
             interrupted_pane_ids: std::collections::HashSet::new(),
             pending_command_palette: None,
+            pending_row_context: None,
+            last_mouse_row_click: None,
             sweep_progress: None,
         };
 
@@ -340,11 +355,8 @@ impl App {
         }
 
         // Apply session scope filter after caching repo roots
-        if self.scope_mode == ScopeMode::Session
-            && let Some(ref session) = self.launch_session
-        {
-            self.all_agents.retain(|a| a.session == *session);
-        }
+        self.scope_mode
+            .retain_agents(&mut self.all_agents, self.launch_session.as_deref());
 
         // Trigger background git status fetch every 5 seconds
         if self.last_git_fetch.elapsed() >= Duration::from_secs(5) {
@@ -374,5 +386,39 @@ impl App {
 
         // Apply name filter, stale filter, sort, and restore selection
         self.apply_filters();
+    }
+
+    pub(crate) fn keymap_context(&self) -> Context {
+        match &self.view_mode {
+            ViewMode::Dashboard => match self.active_tab {
+                DashboardTab::Agents => {
+                    if self.filter_active {
+                        Context::DashboardFilter
+                    } else if self.input_mode {
+                        Context::DashboardInput
+                    } else {
+                        Context::DashboardNormal
+                    }
+                }
+                DashboardTab::Worktrees => {
+                    if self.worktree_filter_active {
+                        Context::WorktreeFilter
+                    } else {
+                        Context::WorktreeNormal
+                    }
+                }
+            },
+            ViewMode::Diff(diff) => {
+                if diff.patch_mode {
+                    if diff.comment_input.is_some() {
+                        Context::Comment
+                    } else {
+                        Context::Patch
+                    }
+                } else {
+                    Context::DiffNormal
+                }
+            }
+        }
     }
 }

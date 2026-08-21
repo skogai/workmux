@@ -11,11 +11,12 @@ use ratatui::{
 use std::collections::{BTreeMap, HashSet};
 
 use crate::agent_display::strip_oc_title_prefix;
+use crate::config::AgentColumn;
 
 use super::super::app::{App, DashboardTab};
-use super::super::spinner::SPINNER_FRAMES;
 use super::format;
 use super::format::{format_git_status, format_pr_status, truncate};
+use super::theme::ThemePalette;
 use super::worktree::{render_worktree_preview, render_worktree_table};
 
 /// Render the tab header line showing Agents | Worktrees with active tab highlighted.
@@ -149,63 +150,164 @@ pub fn render_dashboard(f: &mut Frame, app: &mut App) {
     }
 }
 
-fn render_table(f: &mut Frame, app: &mut App, area: Rect) {
-    // Check if we should show the PR column (only when at least one agent has a PR)
-    let show_pr_column = app.has_any_pr();
-    let show_check_counts = app.config.dashboard.show_check_counts();
+/// Per-agent cell content, assembled before the configured column order is
+/// applied so every column reads from the same row.
+struct AgentRowData {
+    jump_key: String,
+    project: String,
+    worktree_display: String,
+    worktree_base: String,
+    worktree_suffix: String,
+    is_main: bool,
+    is_current: bool,
+    git_spans: Vec<(String, Style)>,
+    pr_spans: Option<Vec<(String, Style)>>,
+    status_spans: Vec<(String, Style)>,
+    duration_line: Line<'static>,
+    title: String,
+}
 
-    // Check if git data is being refreshed
-    let is_git_fetching = app
-        .is_git_fetching
-        .load(std::sync::atomic::Ordering::Relaxed);
+/// Auto-sized widths of the agents table columns that size to their content.
+struct AgentColumnWidths {
+    project: u16,
+    worktree: u16,
+    git: u16,
+    pr: u16,
+    title: u16,
+}
 
-    // Build header with spinner in Git column when fetching
-    let git_header = if is_git_fetching {
-        let spinner = SPINNER_FRAMES[app.spinner_frame as usize % SPINNER_FRAMES.len()];
-        Line::from(vec![
-            Span::styled("Git ", Style::default().fg(app.palette.header).bold()),
-            Span::styled(spinner.to_string(), Style::default().fg(app.palette.dimmed)),
-        ])
+/// Columns to render, given the configured order. The PR column carries content
+/// only once an agent has GitHub status, so it drops out until then, unless it
+/// is the only thing left to show and dropping it would blank the table.
+fn visible_columns(configured: &[AgentColumn], show_pr_column: bool) -> Vec<AgentColumn> {
+    let visible: Vec<AgentColumn> = configured
+        .iter()
+        .copied()
+        .filter(|column| *column != AgentColumn::Pr || show_pr_column)
+        .collect();
+
+    if visible.is_empty() {
+        configured.to_vec()
     } else {
-        Line::from(Span::styled(
-            "Git",
-            Style::default().fg(app.palette.header).bold(),
-        ))
-    };
-
-    // Build PR header with spinner when fetching
-    let pr_header = if app.is_pr_fetching() {
-        let spinner = SPINNER_FRAMES[app.spinner_frame as usize % SPINNER_FRAMES.len()];
-        Line::from(vec![
-            Span::styled("PR ", Style::default().fg(app.palette.header).bold()),
-            Span::styled(spinner.to_string(), Style::default().fg(app.palette.dimmed)),
-        ])
-    } else {
-        Line::from(Span::styled(
-            "PR",
-            Style::default().fg(app.palette.header).bold(),
-        ))
-    };
-
-    let header_style = Style::default().fg(app.palette.header).bold();
-    let mut header_cells = vec![
-        Cell::from("#").style(header_style),
-        Cell::from("Project").style(header_style),
-        Cell::from("Worktree").style(header_style),
-        Cell::from(git_header),
-    ];
-
-    if show_pr_column {
-        header_cells.push(Cell::from(pr_header));
+        visible
     }
+}
 
-    header_cells.extend(vec![
-        Cell::from("Status").style(header_style),
-        Cell::from("Time").style(header_style),
-        Cell::from("Title").style(header_style),
-    ]);
+/// Build the cell of one configured column for one agent row.
+fn agent_cell(column: AgentColumn, row: &AgentRowData, palette: &ThemePalette) -> Cell<'static> {
+    match column {
+        AgentColumn::Number => {
+            Cell::from(row.jump_key.clone()).style(Style::default().fg(palette.keycap))
+        }
+        AgentColumn::Project => Cell::from(row.project.clone()),
+        AgentColumn::Worktree => {
+            let worktree_style = format::make_row_style(row.is_current, row.is_main, palette);
+            // Worktree name with dimmed pane suffix
+            let worktree_line = if row.worktree_suffix.is_empty() {
+                Line::from(Span::styled(row.worktree_base.clone(), worktree_style))
+            } else {
+                Line::from(vec![
+                    Span::styled(row.worktree_base.clone(), worktree_style),
+                    Span::styled(
+                        row.worktree_suffix.clone(),
+                        Style::default().fg(palette.dimmed),
+                    ),
+                ])
+            };
+            Cell::from(worktree_line)
+        }
+        AgentColumn::Git => Cell::from(format::spans_to_line(row.git_spans.clone())),
+        AgentColumn::Pr => Cell::from(format::spans_to_line(
+            row.pr_spans.clone().unwrap_or_default(),
+        )),
+        AgentColumn::Status => Cell::from(format::spans_to_line(row.status_spans.clone())),
+        AgentColumn::Time => Cell::from(row.duration_line.clone()),
+        AgentColumn::Title => Cell::from(row.title.clone()),
+    }
+}
 
-    let header = Row::new(header_cells).height(1);
+/// Assemble the agents table. Header cells, row cells and width constraints are
+/// all derived from `columns`, so a reordered config can never desynchronise
+/// them.
+fn build_agent_table(
+    columns: &[AgentColumn],
+    row_data: Vec<AgentRowData>,
+    widths: AgentColumnWidths,
+    header_state: format::ResourceHeaderState<'_>,
+) -> Table<'static> {
+    let palette = header_state.palette;
+
+    let header_cells: Vec<format::ResourceHeaderCell> = columns
+        .iter()
+        .map(|column| match column {
+            AgentColumn::Number => format::ResourceHeaderCell::Plain("#"),
+            AgentColumn::Project => format::ResourceHeaderCell::Plain("Project"),
+            AgentColumn::Worktree => format::ResourceHeaderCell::Plain("Worktree"),
+            AgentColumn::Git => format::ResourceHeaderCell::Git,
+            AgentColumn::Pr => format::ResourceHeaderCell::Pr,
+            AgentColumn::Status => format::ResourceHeaderCell::Plain("Status"),
+            AgentColumn::Time => format::ResourceHeaderCell::Plain("Time"),
+            AgentColumn::Title => format::ResourceHeaderCell::Plain("Title"),
+        })
+        .collect();
+
+    let rows: Vec<Row> = row_data
+        .into_iter()
+        .map(|row_data| {
+            let cells: Vec<Cell> = columns
+                .iter()
+                .map(|column| agent_cell(*column, &row_data, palette))
+                .collect();
+
+            let row = Row::new(cells);
+            // Subtle background for the active worktree row
+            if row_data.is_current {
+                row.style(Style::default().bg(palette.current_row_bg))
+            } else {
+                row
+            }
+        })
+        .collect();
+
+    let last_column = columns.len().saturating_sub(1);
+    let constraints: Vec<Constraint> = columns
+        .iter()
+        .enumerate()
+        .map(|(index, column)| match column {
+            AgentColumn::Number => Constraint::Length(2), // jump key
+            AgentColumn::Project => Constraint::Length(widths.project), // auto-sized
+            AgentColumn::Worktree => Constraint::Length(widths.worktree), // auto-sized
+            AgentColumn::Git => Constraint::Length(widths.git), // auto-sized
+            AgentColumn::Pr => Constraint::Length(widths.pr), // auto-sized
+            AgentColumn::Status => Constraint::Length(8), // fixed (icons)
+            AgentColumn::Time => Constraint::Length(10),  // HH:MM:SS + padding
+            // A Fill column absorbs slack at its own position, which would
+            // strand every column after it against the right edge. Only the
+            // trailing title takes the remaining width; elsewhere it sizes to
+            // its content like any other column, leaving the slack at the end.
+            AgentColumn::Title if index == last_column => Constraint::Fill(1),
+            AgentColumn::Title => Constraint::Length(widths.title),
+        })
+        .collect();
+
+    let highlight_symbol = Text::from(Line::from(Span::styled(
+        "▌ ",
+        Style::default().fg(palette.info),
+    )));
+    let row_highlight_style = Style::default().bg(palette.highlight_row_bg);
+
+    Table::new(rows, constraints)
+        .header(format::resource_table_header(header_state, &header_cells))
+        .block(Block::default())
+        .row_highlight_style(row_highlight_style)
+        .highlight_symbol(highlight_symbol)
+}
+
+fn render_table(f: &mut Frame, app: &mut App, area: Rect) {
+    // Show the GitHub column when at least one agent has a PR or checks.
+    let show_pr_column = app.has_any_github_status();
+    let show_check_counts = app.config.dashboard.show_check_counts();
+    let columns = visible_columns(&app.config.dashboard.agent_columns(), show_pr_column);
 
     // Group agents by (session, window_name) to detect multi-pane windows
     let mut window_groups: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
@@ -277,10 +379,11 @@ fn render_table(f: &mut Frame, app: &mut App, area: Rect) {
                 })
                 .unwrap_or_default();
             let status_spans = app.get_status_display(agent);
-            let duration = app
-                .get_elapsed(agent)
+            let elapsed = app.get_elapsed(agent);
+            let duration = elapsed
                 .map(|d| app.format_duration(d))
                 .unwrap_or_else(|| "-".to_string());
+            let duration_line = format::elapsed_time_line(duration, elapsed, &app.palette);
 
             // Get git status for this worktree (may be None if not yet fetched)
             let git_status = app.git_statuses.get(&agent.path);
@@ -289,8 +392,10 @@ fn render_table(f: &mut Frame, app: &mut App, area: Rect) {
             // Get PR status for this agent (only if column is shown)
             let pr_spans = if show_pr_column {
                 let pr = app.get_pr_for_agent(agent);
+                let checks = app.get_checks_for_agent(agent);
                 Some(format_pr_status(
                     pr,
+                    checks,
                     show_check_counts,
                     app.spinner_frame,
                     &app.palette,
@@ -299,7 +404,7 @@ fn render_table(f: &mut Frame, app: &mut App, area: Rect) {
                 None
             };
 
-            (
+            AgentRowData {
                 jump_key,
                 project,
                 worktree_display,
@@ -310,37 +415,30 @@ fn render_table(f: &mut Frame, app: &mut App, area: Rect) {
                 git_spans,
                 pr_spans,
                 status_spans,
-                duration,
+                duration_line,
                 title,
-            )
+            }
         })
         .collect();
 
     // Calculate max project name width (with padding, capped)
-    let max_project_width = row_data
-        .iter()
-        .map(|(_, project, _, _, _, _, _, _, _, _, _, _)| project.len())
-        .max()
-        .unwrap_or(5)
-        .clamp(5, 20) // min 5, max 20
-        + 2; // padding
+    let project_names: Vec<String> = row_data.iter().map(|r| r.project.clone()).collect();
+    let max_project_width = format::calc_column_width(&project_names, 5, 20, 2);
 
     // Calculate max worktree name width (with padding, capped)
     // Use at least 8 to fit the "Worktree" header, at most 25 to keep layout compact
-    let max_worktree_width = row_data
+    let worktree_names: Vec<String> = row_data
         .iter()
-        .map(|(_, _, worktree_display, _, _, _, _, _, _, _, _, _)| worktree_display.len())
-        .max()
-        .unwrap_or(8)
-        .clamp(8, 25)
-        + 1; // padding
+        .map(|r| r.worktree_display.clone())
+        .collect();
+    let max_worktree_width = format::calc_column_width(&worktree_names, 8, 25, 1);
 
     // Calculate max git status width (sum of all span character counts)
     // Use chars().count() instead of len() because Nerd Font icons are multi-byte
     let max_git_width = row_data
         .iter()
-        .map(|(_, _, _, _, _, _, _, git_spans, _, _, _, _)| {
-            git_spans
+        .map(|r| {
+            r.git_spans
                 .iter()
                 .map(|(text, _)| text.chars().count())
                 .sum::<usize>()
@@ -351,131 +449,44 @@ fn render_table(f: &mut Frame, app: &mut App, area: Rect) {
         + 1; // padding
 
     // Calculate max PR status width (only if showing PR column)
-    let max_pr_width = if show_pr_column {
-        row_data
-            .iter()
-            .filter_map(|(_, _, _, _, _, _, _, _, pr_spans, _, _, _)| pr_spans.as_ref())
-            .map(|spans| {
-                spans
-                    .iter()
-                    .map(|(text, _)| text.chars().count())
-                    .sum::<usize>()
-            })
-            .max()
-            .unwrap_or(4)
-            .clamp(4, 20) // Accommodate check icons + counts + inline timer
-            + 1
-    } else {
-        0
-    };
+    let max_pr_width = row_data
+        .iter()
+        .filter_map(|r| r.pr_spans.as_ref())
+        .map(|spans| {
+            spans
+                .iter()
+                .map(|(text, _)| text.chars().count())
+                .sum::<usize>()
+        })
+        .max()
+        .unwrap_or(4)
+        .clamp(4, 20) // Accommodate check icons + counts + inline timer
+        + 1;
 
-    let rows: Vec<Row> = row_data
-        .into_iter()
-        .map(
-            |(
-                jump_key,
-                project,
-                _worktree_display,
-                worktree_base,
-                worktree_suffix,
-                is_main,
-                is_current,
-                git_spans,
-                pr_spans,
-                status_spans,
-                duration,
-                title,
-            )| {
-                let worktree_style = if is_current {
-                    Style::default().fg(app.palette.current_worktree_fg)
-                } else if is_main {
-                    Style::default().fg(app.palette.dimmed)
-                } else {
-                    Style::default()
-                };
+    // Title width, used when the title is not the trailing column and so has to
+    // size to its content. Capped to leave room for the columns after it.
+    let titles: Vec<String> = row_data.iter().map(|r| r.title.clone()).collect();
+    let max_title_width = format::calc_column_width(&titles, 5, 60, 1);
 
-                // Worktree name with dimmed pane suffix
-                let worktree_line = if worktree_suffix.is_empty() {
-                    Line::from(Span::styled(worktree_base, worktree_style))
-                } else {
-                    Line::from(vec![
-                        Span::styled(worktree_base, worktree_style),
-                        Span::styled(worktree_suffix, Style::default().fg(app.palette.dimmed)),
-                    ])
-                };
-
-                // Convert git spans to a Line
-                let git_line = Line::from(
-                    git_spans
-                        .into_iter()
-                        .map(|(text, style)| Span::styled(text, style))
-                        .collect::<Vec<_>>(),
-                );
-
-                let mut cells = vec![
-                    Cell::from(jump_key).style(Style::default().fg(app.palette.keycap)),
-                    Cell::from(project),
-                    Cell::from(worktree_line),
-                    Cell::from(git_line),
-                ];
-
-                // Add PR cell if column is shown
-                if let Some(pr_spans) = pr_spans {
-                    let pr_line = Line::from(
-                        pr_spans
-                            .into_iter()
-                            .map(|(text, style)| Span::styled(text, style))
-                            .collect::<Vec<_>>(),
-                    );
-                    cells.push(Cell::from(pr_line));
-                }
-
-                let status_line = Line::from(
-                    status_spans
-                        .into_iter()
-                        .map(|(text, style)| Span::styled(text, style))
-                        .collect::<Vec<_>>(),
-                );
-                cells.extend(vec![
-                    Cell::from(status_line),
-                    Cell::from(duration),
-                    Cell::from(title),
-                ]);
-
-                let row = Row::new(cells);
-                // Subtle background for the active worktree row
-                if is_current {
-                    row.style(Style::default().bg(app.palette.current_row_bg))
-                } else {
-                    row
-                }
-            },
-        )
-        .collect();
-
-    // Build column constraints conditionally based on whether PR column is shown
-    let mut constraints = vec![
-        Constraint::Length(2),                         // #: jump key
-        Constraint::Length(max_project_width as u16),  // Project: auto-sized
-        Constraint::Length(max_worktree_width as u16), // Worktree: auto-sized
-        Constraint::Length(max_git_width as u16),      // Git: auto-sized
-    ];
-
-    if show_pr_column {
-        constraints.push(Constraint::Length(max_pr_width as u16)); // PR: auto-sized
-    }
-
-    constraints.extend(vec![
-        Constraint::Length(8),  // Status: fixed (icons)
-        Constraint::Length(10), // Time: HH:MM:SS + padding
-        Constraint::Fill(1),    // Title: takes remaining space
-    ]);
-
-    let table = Table::new(rows, constraints)
-        .header(header)
-        .block(Block::default())
-        .row_highlight_style(Style::default().bg(app.palette.highlight_row_bg))
-        .highlight_symbol("> ");
+    let table = build_agent_table(
+        &columns,
+        row_data,
+        AgentColumnWidths {
+            project: max_project_width,
+            worktree: max_worktree_width,
+            git: max_git_width as u16,
+            pr: max_pr_width as u16,
+            title: max_title_width,
+        },
+        format::ResourceHeaderState {
+            palette: &app.palette,
+            spinner_frame: app.spinner_frame,
+            git_fetching: app
+                .is_git_fetching
+                .load(std::sync::atomic::Ordering::Relaxed),
+            pr_fetching: app.is_pr_fetching(),
+        },
+    );
 
     f.render_stateful_widget(table, area, &mut app.table_state);
 }
@@ -579,7 +590,7 @@ fn render_preview(f: &mut Frame, app: &mut App, area: Rect) {
 // ── Footer rendering ────────────────────────────────────────────
 
 /// Filter mode footer
-fn render_footer_filter<'a>(app: &'a App) -> Paragraph<'a> {
+fn render_footer_filter_mode<'a>(app: &'a App, filter_text: &'a str) -> Paragraph<'a> {
     Paragraph::new(Line::from(vec![
         Span::styled(
             "  /",
@@ -587,7 +598,7 @@ fn render_footer_filter<'a>(app: &'a App) -> Paragraph<'a> {
                 .fg(app.palette.keycap)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw(app.filter_text.as_str()),
+        Span::raw(filter_text),
         Span::styled("_", Style::default().fg(app.palette.keycap)),
         Span::raw("  "),
         Span::styled("Enter", Style::default().fg(app.palette.dimmed)),
@@ -595,6 +606,10 @@ fn render_footer_filter<'a>(app: &'a App) -> Paragraph<'a> {
         Span::styled("Esc", Style::default().fg(app.palette.dimmed)),
         Span::raw(" clear"),
     ]))
+}
+
+fn render_footer_filter<'a>(app: &'a App) -> Paragraph<'a> {
+    render_footer_filter_mode(app, app.filter_text.as_str())
 }
 
 /// Input mode footer
@@ -612,6 +627,65 @@ fn render_footer_input<'a>(app: &'a App) -> Paragraph<'a> {
     ]))
 }
 
+// ── Shared footer helpers ───────────────────────────────────────
+
+fn footer_cmd(k: &str, l: &str, dimmed: Style, bold_text: Style) -> Vec<Span<'static>> {
+    vec![
+        Span::styled(k.to_string(), dimmed),
+        Span::styled(format!(" {l}"), bold_text),
+    ]
+}
+
+fn footer_toggle(
+    k: &str,
+    l: &str,
+    v: &str,
+    active: bool,
+    dimmed: Style,
+    bold_text: Style,
+    active_style: Style,
+) -> Vec<Span<'static>> {
+    vec![
+        Span::styled(k.to_string(), dimmed),
+        Span::styled(format!(" {l} "), bold_text),
+        Span::styled(format!("({v})"), if active { active_style } else { dimmed }),
+    ]
+}
+
+fn footer_pipe(pipe_style: Style) -> Span<'static> {
+    Span::styled(" \u{2502} ", pipe_style)
+}
+
+fn render_right_help(f: &mut Frame, area: Rect, dimmed: Style, bold_text: Style) {
+    let right = Line::from(vec![
+        Span::styled("?", dimmed),
+        Span::styled(" Help ", bold_text),
+    ]);
+    let cols = Layout::horizontal([Constraint::Fill(1), Constraint::Length(7)]).split(area);
+    f.render_widget(Paragraph::new(right), cols[1]);
+}
+
+fn render_pinned_footer(
+    f: &mut Frame,
+    area: Rect,
+    items: &[Vec<Span<'static>>],
+    dimmed: Style,
+    bold_text: Style,
+    pipe_style: Style,
+) {
+    let mut s: Vec<Span<'static>> = vec![Span::raw("  ")];
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            s.push(footer_pipe(pipe_style));
+        }
+        s.extend(item.iter().cloned());
+    }
+
+    let cols = Layout::horizontal([Constraint::Fill(1), Constraint::Length(7)]).split(area);
+    f.render_widget(Paragraph::new(Line::from(s)), cols[0]);
+    render_right_help(f, area, dimmed, bold_text);
+}
+
 /// Normal mode footer with right-pinned help
 fn render_footer_normal(f: &mut Frame, app: &App, area: Rect) {
     let p = &app.palette;
@@ -621,91 +695,49 @@ fn render_footer_normal(f: &mut Frame, app: &App, area: Rect) {
     let pipe_style = Style::default().fg(p.border);
     let active_style = Style::default().fg(p.info);
 
-    let cmd = |k: String, l: String| -> Vec<Span<'static>> {
-        vec![
-            Span::styled(k, dimmed),
-            Span::styled(format!(" {}", l), bold_text),
-        ]
-    };
-    let toggle = |k: String, l: String, v: String, active: bool| -> Vec<Span<'static>> {
-        vec![
-            Span::styled(k, dimmed),
-            Span::styled(format!(" {} ", l), bold_text),
-            Span::styled(
-                format!("({})", v),
-                if active { active_style } else { dimmed },
-            ),
-        ]
-    };
-    let pipe = || -> Span<'static> { Span::styled(" \u{2502} ", pipe_style) };
-
     let sort = app.sort_mode.label();
     let scope = app.scope_mode.label();
     let stale = if app.hide_stale { "hidden" } else { "shown" };
     let scope_active = scope != "all";
     let stale_active = stale == "hidden";
 
-    let mut s: Vec<Span<'static>> = vec![Span::raw("  ")];
-    s.extend(cmd("i".into(), "Input".into()));
-    s.push(pipe());
-    s.extend(cmd("d".into(), "Diff".into()));
-    s.push(pipe());
-    s.extend(cmd("o".into(), "PR".into()));
-    s.push(pipe());
-    s.extend(cmd("1-9".into(), "Jump".into()));
-    s.push(pipe());
-    s.extend(toggle("s".into(), "Sort".into(), sort.to_string(), true));
-    s.push(pipe());
-    s.extend(toggle(
-        "F".into(),
-        "Scope".into(),
-        scope.to_string(),
-        scope_active,
-    ));
-    s.push(pipe());
-    s.extend(toggle(
-        "f".into(),
-        "Stale".into(),
-        stale.to_string(),
-        stale_active,
-    ));
+    let mut items: Vec<Vec<Span<'static>>> = vec![
+        footer_cmd("i", "Input", dimmed, bold_text),
+        footer_cmd("d", "Diff", dimmed, bold_text),
+        footer_cmd("o", "PR", dimmed, bold_text),
+        footer_cmd("1-9", "Jump", dimmed, bold_text),
+        footer_toggle("s", "Sort", sort, true, dimmed, bold_text, active_style),
+        footer_toggle(
+            "F",
+            "Scope",
+            scope,
+            scope_active,
+            dimmed,
+            bold_text,
+            active_style,
+        ),
+        footer_toggle(
+            "f",
+            "Stale",
+            stale,
+            stale_active,
+            dimmed,
+            bold_text,
+            active_style,
+        ),
+    ];
     if !app.filter_text.is_empty() {
-        s.push(pipe());
-        s.extend(cmd("/".into(), app.filter_text.clone()));
+        items.push(footer_cmd("/", &app.filter_text, dimmed, bold_text));
     }
-    s.push(pipe());
-    s.extend(cmd("Tab".into(), "Worktrees".into()));
-    s.push(pipe());
-    s.extend(cmd("q".into(), "Quit".into()));
+    items.push(footer_cmd("Tab", "Worktrees", dimmed, bold_text));
+    items.push(footer_cmd("q", "Quit", dimmed, bold_text));
 
-    // Split footer: left commands, right-pinned help
-    let right = Line::from(vec![
-        Span::styled("?", dimmed),
-        Span::styled(" Help ", bold_text),
-    ]);
-    let cols = Layout::horizontal([Constraint::Fill(1), Constraint::Length(7)]).split(area);
-
-    f.render_widget(Paragraph::new(Line::from(s)), cols[0]);
-    f.render_widget(Paragraph::new(right), cols[1]);
+    render_pinned_footer(f, area, &items, dimmed, bold_text, pipe_style);
 }
 
 /// Worktree filter mode footer
 fn render_worktree_footer_filter<'a>(app: &'a App) -> Paragraph<'a> {
-    Paragraph::new(Line::from(vec![
-        Span::styled(
-            "  /",
-            Style::default()
-                .fg(app.palette.keycap)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(app.worktree_filter_text.as_str()),
-        Span::styled("_", Style::default().fg(app.palette.keycap)),
-        Span::raw("  "),
-        Span::styled("Enter", Style::default().fg(app.palette.dimmed)),
-        Span::raw(" accept  "),
-        Span::styled("Esc", Style::default().fg(app.palette.dimmed)),
-        Span::raw(" clear"),
-    ]))
+    render_footer_filter_mode(app, app.worktree_filter_text.as_str())
 }
 
 /// Worktree normal mode footer
@@ -714,61 +746,171 @@ fn render_worktree_footer_normal(f: &mut Frame, app: &App, area: Rect) {
 
     let dimmed = Style::default().fg(p.dimmed);
     let bold_text = Style::default().fg(p.text).add_modifier(Modifier::BOLD);
-    let active_style = Style::default().fg(p.accent);
     let pipe_style = Style::default().fg(p.border);
-
-    let cmd = |k: String, l: String| -> Vec<Span<'static>> {
-        vec![
-            Span::styled(k, dimmed),
-            Span::styled(format!(" {}", l), bold_text),
-        ]
-    };
-    let toggle = |k: String, l: String, v: String, active: bool| -> Vec<Span<'static>> {
-        vec![
-            Span::styled(k, dimmed),
-            Span::styled(format!(" {} ", l), bold_text),
-            Span::styled(
-                format!("({})", v),
-                if active { active_style } else { dimmed },
-            ),
-        ]
-    };
-    let pipe = || -> Span<'static> { Span::styled(" \u{2502} ", pipe_style) };
+    let active_style = Style::default().fg(p.accent);
 
     let sort = app.worktree_sort_mode.label();
 
-    let mut s: Vec<Span<'static>> = vec![Span::raw("  ")];
-    s.extend(cmd("a".into(), "Add".into()));
-    s.push(pipe());
-    s.extend(cmd("r".into(), "Remove".into()));
-    s.push(pipe());
-    s.extend(cmd("R".into(), "Sweep".into()));
-    s.push(pipe());
-    s.extend(cmd("c".into(), "Close".into()));
-    s.push(pipe());
-    s.extend(cmd("o".into(), "PR".into()));
-    s.push(pipe());
-    s.extend(cmd("1-9".into(), "Jump".into()));
-    s.push(pipe());
-    s.extend(toggle("s".into(), "Sort".into(), sort.to_string(), true));
-    s.push(pipe());
-    s.extend(cmd("p".into(), "Project".into()));
+    let mut items: Vec<Vec<Span<'static>>> = vec![
+        footer_cmd("a", "Add", dimmed, bold_text),
+        footer_cmd("r", "Remove", dimmed, bold_text),
+        footer_cmd("R", "Sweep", dimmed, bold_text),
+        footer_cmd("c", "Close", dimmed, bold_text),
+        footer_cmd("o", "PR", dimmed, bold_text),
+        footer_cmd("1-9", "Jump", dimmed, bold_text),
+        footer_toggle("s", "Sort", sort, true, dimmed, bold_text, active_style),
+        footer_cmd("p", "Project", dimmed, bold_text),
+    ];
     if !app.worktree_filter_text.is_empty() {
-        s.push(pipe());
-        s.extend(cmd("/".into(), app.worktree_filter_text.clone()));
+        items.push(footer_cmd(
+            "/",
+            &app.worktree_filter_text,
+            dimmed,
+            bold_text,
+        ));
     }
-    s.push(pipe());
-    s.extend(cmd("Tab".into(), "Agents".into()));
-    s.push(pipe());
-    s.extend(cmd("q".into(), "Quit".into()));
+    items.push(footer_cmd("Tab", "Agents", dimmed, bold_text));
+    items.push(footer_cmd("q", "Quit", dimmed, bold_text));
 
-    // Split footer: left commands, right-pinned help
-    let right = Line::from(vec![
-        Span::styled("?", dimmed),
-        Span::styled(" Help ", bold_text),
-    ]);
-    let cols = Layout::horizontal([Constraint::Fill(1), Constraint::Length(7)]).split(area);
+    render_pinned_footer(f, area, &items, dimmed, bold_text, pipe_style);
+}
 
-    f.render_widget(Paragraph::new(Line::from(s)), cols[0]);
-    f.render_widget(Paragraph::new(right), cols[1]);
+#[cfg(test)]
+mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::widgets::TableState;
+
+    use super::*;
+    use crate::config::{ThemeConfig, ThemeMode};
+
+    fn palette() -> ThemePalette {
+        ThemePalette::from_config(&ThemeConfig::default(), ThemeMode::Dark)
+    }
+
+    fn row(palette: &ThemePalette) -> AgentRowData {
+        AgentRowData {
+            jump_key: "1".to_string(),
+            project: "proj".to_string(),
+            worktree_display: "wt".to_string(),
+            worktree_base: "wt".to_string(),
+            worktree_suffix: String::new(),
+            is_main: false,
+            is_current: false,
+            git_spans: vec![("+1".to_string(), Style::default())],
+            pr_spans: Some(vec![("#7".to_string(), Style::default())]),
+            status_spans: vec![("work".to_string(), Style::default())],
+            duration_line: format::elapsed_time_line("00:42".to_string(), Some(42), palette),
+            title: "the title".to_string(),
+        }
+    }
+
+    /// Render the agents table and return one line of the output buffer.
+    fn render_line(columns: &[AgentColumn], line: u16) -> String {
+        let palette = palette();
+        let table = build_agent_table(
+            columns,
+            vec![row(&palette)],
+            AgentColumnWidths {
+                project: 8,
+                worktree: 9,
+                git: 6,
+                pr: 5,
+                title: 12,
+            },
+            format::ResourceHeaderState {
+                palette: &palette,
+                spinner_frame: 0,
+                git_fetching: false,
+                pr_fetching: false,
+            },
+        );
+
+        let width = 80u16;
+        let mut terminal = Terminal::new(TestBackend::new(width, 4)).unwrap();
+        terminal
+            .draw(|f| f.render_stateful_widget(table, f.area(), &mut TableState::default()))
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        (0..width)
+            .map(|x| buffer[(x, line)].symbol())
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+
+    /// Reordered list, including the `#` jump key away from its usual place.
+    const REORDERED: [AgentColumn; 4] = [
+        AgentColumn::Title,
+        AgentColumn::Status,
+        AgentColumn::Number,
+        AgentColumn::Project,
+    ];
+
+    #[test]
+    fn agents_table_header_follows_column_order() {
+        assert_eq!(
+            render_line(&crate::config::DEFAULT_AGENT_COLUMNS, 0),
+            "#  Project  Worktree  Git    PR    Status   Time       Title"
+        );
+        assert_eq!(
+            render_line(&REORDERED, 0),
+            "Title        Status   #  Project"
+        );
+    }
+
+    #[test]
+    fn agents_table_rows_follow_column_order() {
+        assert_eq!(
+            render_line(&crate::config::DEFAULT_AGENT_COLUMNS, 1),
+            "1  proj     wt        +1     #7    work     00:42      the title"
+        );
+        assert_eq!(render_line(&REORDERED, 1), "the title    work     1  proj");
+    }
+
+    #[test]
+    fn agents_table_omits_unlisted_columns() {
+        assert_eq!(
+            render_line(&[AgentColumn::Worktree, AgentColumn::Title], 0),
+            "Worktree  Title"
+        );
+        assert_eq!(
+            render_line(&[AgentColumn::Worktree, AgentColumn::Title], 1),
+            "wt        the title"
+        );
+    }
+
+    #[test]
+    fn agents_table_keeps_columns_after_a_title_contiguous() {
+        // A Fill title would push Status and Project to the right edge
+        assert_eq!(
+            render_line(&[AgentColumn::Title, AgentColumn::Status], 0),
+            "Title        Status"
+        );
+        assert_eq!(
+            render_line(&[AgentColumn::Title, AgentColumn::Status], 1),
+            "the title    work"
+        );
+    }
+
+    #[test]
+    fn pr_column_hidden_until_an_agent_has_github_status() {
+        assert_eq!(
+            visible_columns(&[AgentColumn::Worktree, AgentColumn::Pr], false),
+            vec![AgentColumn::Worktree]
+        );
+        assert_eq!(
+            visible_columns(&[AgentColumn::Worktree, AgentColumn::Pr], true),
+            vec![AgentColumn::Worktree, AgentColumn::Pr]
+        );
+    }
+
+    #[test]
+    fn hiding_the_pr_column_never_empties_the_table() {
+        assert_eq!(
+            visible_columns(&[AgentColumn::Pr], false),
+            vec![AgentColumn::Pr]
+        );
+    }
 }

@@ -6,6 +6,8 @@ mod cli;
 mod cmd;
 mod command;
 mod config;
+mod creation_time;
+mod frozen_config;
 mod git;
 mod github;
 mod llm;
@@ -21,6 +23,8 @@ mod skills;
 mod spinner;
 mod state;
 mod template;
+#[cfg(test)]
+mod test_support;
 mod tips;
 mod tmux_style;
 mod ui;

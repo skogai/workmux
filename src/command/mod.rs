@@ -14,7 +14,10 @@ pub mod last_done;
 pub mod list;
 pub mod merge;
 pub mod open;
+pub mod pane_history;
 pub mod path;
+pub mod reap_agents;
+pub mod rebase;
 pub mod remove;
 pub mod rename;
 pub mod resurrect;
@@ -28,6 +31,7 @@ pub mod setup;
 pub mod sidebar;
 pub mod status;
 pub mod sync_files;
+pub mod uninstall;
 pub mod update;
 pub mod wait;
 

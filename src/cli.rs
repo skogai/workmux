@@ -1,11 +1,42 @@
 use crate::command::args::{MultiArgs, PromptArgs, RescueArgs, SetupFlags};
-use crate::config::MuxMode;
+use crate::config::{MuxMode, SidebarPosition};
+use crate::workflow::pr::PrReference;
 use crate::{claude, command, config, git, nerdfont};
 use anyhow::{Context, Result};
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
 use std::path::PathBuf;
+
+macro_rules! impl_passthrough_typed_value_parser {
+    ($parser:ty) => {
+        impl clap::builder::TypedValueParser for $parser {
+            type Value = String;
+
+            fn parse_ref(
+                &self,
+                cmd: &clap::Command,
+                _arg: Option<&clap::Arg>,
+                value: &std::ffi::OsStr,
+            ) -> Result<Self::Value, clap::Error> {
+                clap::builder::StringValueParser::new().parse_ref(cmd, None, value)
+            }
+
+            fn possible_values(
+                &self,
+            ) -> Option<Box<dyn Iterator<Item = clap::builder::PossibleValue> + '_>> {
+                None
+            }
+        }
+    };
+}
+
+fn try_list_worktrees() -> Option<Vec<(PathBuf, String)>> {
+    if !git::is_git_repo().unwrap_or(false) {
+        return None;
+    }
+    git::list_worktrees().ok()
+}
 
 #[derive(Clone, Debug)]
 struct WorktreeBranchParser;
@@ -16,15 +47,8 @@ impl WorktreeBranchParser {
     }
 
     fn get_branches(&self) -> Vec<String> {
-        // Don't attempt completions if not in a git repo.
-        if !git::is_git_repo().unwrap_or(false) {
+        let Some(worktrees) = try_list_worktrees() else {
             return Vec::new();
-        }
-
-        let worktrees = match git::list_worktrees() {
-            Ok(wt) => wt,
-            // Fail silently on completion; don't disrupt the user's shell.
-            Err(_) => return Vec::new(),
         };
 
         let main_branch = git::get_default_branch().ok();
@@ -40,28 +64,7 @@ impl WorktreeBranchParser {
     }
 }
 
-impl clap::builder::TypedValueParser for WorktreeBranchParser {
-    type Value = String;
-
-    fn parse_ref(
-        &self,
-        cmd: &clap::Command,
-        _arg: Option<&clap::Arg>,
-        value: &std::ffi::OsStr,
-    ) -> Result<Self::Value, clap::Error> {
-        // Use the default string parser for validation.
-        clap::builder::StringValueParser::new().parse_ref(cmd, None, value)
-    }
-
-    fn possible_values(
-        &self,
-    ) -> Option<Box<dyn Iterator<Item = clap::builder::PossibleValue> + '_>> {
-        // Return None to avoid running git operations during completion script generation.
-        // Dynamic completions are handled by the _complete-branches subcommand,
-        // which is called by the shell only when the user presses TAB.
-        None
-    }
-}
+impl_passthrough_typed_value_parser!(WorktreeBranchParser);
 
 /// Parser for worktree handles (directory names), used for open/path/remove commands.
 #[derive(Clone, Debug)]
@@ -73,15 +76,8 @@ impl WorktreeHandleParser {
     }
 
     fn get_handles() -> Vec<String> {
-        // Don't attempt completions if not in a git repo.
-        if !git::is_git_repo().unwrap_or(false) {
+        let Some(worktrees) = try_list_worktrees() else {
             return Vec::new();
-        }
-
-        let worktrees = match git::list_worktrees() {
-            Ok(wt) => wt,
-            // Fail silently on completion; don't disrupt the user's shell.
-            Err(_) => return Vec::new(),
         };
 
         let main_worktree_root = git::get_main_worktree_root().ok();
@@ -101,28 +97,7 @@ impl WorktreeHandleParser {
     }
 }
 
-impl clap::builder::TypedValueParser for WorktreeHandleParser {
-    type Value = String;
-
-    fn parse_ref(
-        &self,
-        cmd: &clap::Command,
-        _arg: Option<&clap::Arg>,
-        value: &std::ffi::OsStr,
-    ) -> Result<Self::Value, clap::Error> {
-        // Use the default string parser for validation.
-        clap::builder::StringValueParser::new().parse_ref(cmd, None, value)
-    }
-
-    fn possible_values(
-        &self,
-    ) -> Option<Box<dyn Iterator<Item = clap::builder::PossibleValue> + '_>> {
-        // Return None to avoid running git operations during completion script generation.
-        // Dynamic completions are handled by the _complete-handles subcommand,
-        // which is called by the shell only when the user presses TAB.
-        None
-    }
-}
+impl_passthrough_typed_value_parser!(WorktreeHandleParser);
 
 /// Parser for agent targets, used for send/capture/status/wait/run commands.
 ///
@@ -183,25 +158,7 @@ impl AgentTargetParser {
     }
 }
 
-impl clap::builder::TypedValueParser for AgentTargetParser {
-    type Value = String;
-
-    fn parse_ref(
-        &self,
-        cmd: &clap::Command,
-        _arg: Option<&clap::Arg>,
-        value: &std::ffi::OsStr,
-    ) -> Result<Self::Value, clap::Error> {
-        clap::builder::StringValueParser::new().parse_ref(cmd, None, value)
-    }
-
-    fn possible_values(
-        &self,
-    ) -> Option<Box<dyn Iterator<Item = clap::builder::PossibleValue> + '_>> {
-        // Dynamic completions handled by _complete-agent-targets subcommand
-        None
-    }
-}
+impl_passthrough_typed_value_parser!(AgentTargetParser);
 
 #[derive(Clone, Debug)]
 struct GitBranchParser;
@@ -222,28 +179,7 @@ impl GitBranchParser {
     }
 }
 
-impl clap::builder::TypedValueParser for GitBranchParser {
-    type Value = String;
-
-    fn parse_ref(
-        &self,
-        cmd: &clap::Command,
-        _arg: Option<&clap::Arg>,
-        value: &std::ffi::OsStr,
-    ) -> Result<Self::Value, clap::Error> {
-        // Use the default string parser for validation.
-        clap::builder::StringValueParser::new().parse_ref(cmd, None, value)
-    }
-
-    fn possible_values(
-        &self,
-    ) -> Option<Box<dyn Iterator<Item = clap::builder::PossibleValue> + '_>> {
-        // Return None to avoid running git operations during completion script generation.
-        // Dynamic completions are handled by the _complete-git-branches subcommand,
-        // which is called by the shell only when the user presses TAB.
-        None
-    }
-}
+impl_passthrough_typed_value_parser!(GitBranchParser);
 
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
@@ -259,6 +195,7 @@ Worktree lifecycle:
   remove       Remove a worktree, tmux window, and branch without merging [rm]
   rename       Rename a worktree, tmux window/session, and optionally branch
   merge        Merge a branch, then clean up the worktree and tmux window
+  rebase       Rebase a worktree branch onto its base branch
   open         Open a tmux window for an existing worktree
   close        Close a worktree's tmux window (keeps the worktree and branch)
   resurrect    Restore worktree windows after a tmux or computer crash
@@ -283,6 +220,7 @@ Agent interaction:
   capture      Capture terminal output from a running agent
   wait         Wait for agents to reach a target status
   run          Run a command in a worktree's window
+  reap-agents  Exit tracked agent processes older than a configured age
 
 Help and updates:
   docs         Show detailed documentation (renders README.md)
@@ -326,15 +264,15 @@ enum Commands {
         #[arg(required_unless_present_any = ["pr", "auto_name"], value_parser = GitBranchParser::new())]
         branch_name: Option<String>,
 
-        /// Pull request number to checkout
-        #[arg(long, conflicts_with_all = ["base", "auto_name"])]
-        pr: Option<u32>,
+        /// Pull request number or full GitHub or GitHub Enterprise pull request URL to checkout
+        #[arg(long, conflicts_with_all = ["base", "auto_name"], value_name = "NUMBER|URL")]
+        pr: Option<PrReference>,
 
         /// Generate branch name from prompt using LLM
         #[arg(short = 'A', long = "auto-name", conflicts_with = "pr")]
         auto_name: bool,
 
-        /// Base branch/commit/tag to branch from (overrides config base_branch, defaults to current branch)
+        /// Base branch/commit/tag to branch from (overrides config base_branch; config may use "auto"; defaults to current branch)
         #[arg(long)]
         base: Option<String>,
 
@@ -382,6 +320,10 @@ enum Commands {
         /// Create the window in its own tmux session (useful for session-per-project workflows)
         #[arg(short = 's', long, conflicts_with = "mode")]
         session: bool,
+
+        /// Show what would be created without making persistent changes
+        #[arg(long)]
+        dry_run: bool,
 
         /// Use an alternate config file for this invocation (still merges with global config)
         #[arg(long, value_hint = clap::ValueHint::FilePath)]
@@ -492,6 +434,13 @@ enum Commands {
         /// Show a system notification on successful merge
         #[arg(long)]
         notification: bool,
+    },
+
+    /// Rebase a worktree branch onto its base branch
+    Rebase {
+        /// Worktree name or branch (defaults to current directory)
+        #[arg(value_parser = WorktreeHandleParser::new())]
+        name: Option<String>,
     },
 
     /// Rename a worktree, its tmux window/session, and (optionally) its branch
@@ -635,6 +584,18 @@ enum Commands {
         timeout: Option<u64>,
     },
 
+    /// Exit tracked agent processes older than a configured age
+    #[command(name = "reap-agents")]
+    ReapAgents {
+        /// Age threshold in hours
+        #[arg(long, default_value = "24", value_parser = clap::value_parser!(u64).range(1..))]
+        hours: u64,
+
+        /// Actually exit matching agents instead of showing what would happen
+        #[arg(short, long)]
+        force: bool,
+    },
+
     /// Re-apply file operations (copy/symlink) to worktrees
     #[command(name = "sync-files")]
     SyncFiles {
@@ -656,6 +617,14 @@ enum Commands {
         skills: bool,
     },
 
+    /// Remove agent status tracking hooks, skills, and cache/state dirs
+    #[command(hide = true)]
+    Uninstall {
+        /// Show what would be removed without actually removing
+        #[arg(long)]
+        dry_run: bool,
+    },
+
     /// Show detailed documentation (renders README.md)
     Docs,
 
@@ -670,6 +639,11 @@ enum Commands {
         /// Scope sidebar to this session, or toggle this session off when global sidebar is active
         #[arg(short = 's', long)]
         session: bool,
+
+        /// Sidebar placement for this toggle
+        #[arg(long, value_enum)]
+        position: Option<SidebarPosition>,
+
         #[command(subcommand)]
         action: Option<SidebarAction>,
     },
@@ -696,7 +670,11 @@ enum Commands {
 
     /// Reflow sidebar layouts in all windows (internal use, called by tmux hooks)
     #[command(hide = true, name = "_sidebar-reflow-all")]
-    SidebarReflowAll,
+    SidebarReflowAll {
+        /// Exclude this window ID from reflow (e.g. the window that just lost a pane)
+        #[arg(long)]
+        exclude: Option<String>,
+    },
 
     /// Run the sidebar daemon (internal use)
     #[command(hide = true, name = "_sidebar-daemon")]
@@ -820,6 +798,12 @@ pub enum SidebarAction {
         /// Agent number (1-9)
         #[arg(value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
         index: u64,
+    },
+    /// Set sidebar filter mode. Toggles if no mode given.
+    Filter {
+        /// Filter mode: "none"/"all" or "session"/"project"
+        #[arg(value_name = "MODE")]
+        mode: Option<String>,
     },
 }
 
@@ -947,6 +931,7 @@ pub fn run() -> Result<()> {
             wait,
             mode,
             session,
+            dry_run,
             config,
         } => {
             let mode_override = mode
@@ -967,6 +952,7 @@ pub fn run() -> Result<()> {
                 layout,
                 fork,
                 wait,
+                dry_run,
                 mode_override,
                 config.as_deref(),
             )
@@ -1025,6 +1011,7 @@ pub fn run() -> Result<()> {
             no_hooks,
             notification,
         ),
+        Commands::Rebase { name } => command::rebase::run(name.as_deref()),
         Commands::Remove {
             names,
             gone,
@@ -1057,14 +1044,22 @@ pub fn run() -> Result<()> {
             keep,
             timeout,
         } => command::run::run(&name, command, background, keep, timeout),
+        Commands::ReapAgents { hours, force } => {
+            command::reap_agents::run(hours.saturating_mul(3600), force)
+        }
         Commands::Exec { run_dir } => command::exec::run(&run_dir),
         Commands::SyncFiles { all } => command::sync_files::run(all),
         Commands::Init => crate::config::Config::init(),
         Commands::Setup { hooks, skills } => command::setup::run(hooks, skills),
+        Commands::Uninstall { dry_run } => command::uninstall::run(dry_run),
         Commands::Docs => command::docs::run(),
         Commands::Changelog => command::changelog::run(),
         Commands::Update => command::update::run(),
-        Commands::Sidebar { session, action } => match action {
+        Commands::Sidebar {
+            session,
+            position,
+            action,
+        } => match action {
             Some(SidebarAction::Next) => {
                 command::sidebar::navigate(command::sidebar::NavAction::Next)
             }
@@ -1074,18 +1069,21 @@ pub fn run() -> Result<()> {
             Some(SidebarAction::Jump { index }) => {
                 command::sidebar::navigate(command::sidebar::NavAction::Jump(index as usize))
             }
+            Some(SidebarAction::Filter { mode }) => {
+                command::sidebar::set_filter_mode(mode.as_deref())
+            }
             None => {
                 if session {
-                    command::sidebar::toggle_session()
+                    command::sidebar::toggle_session(position)
                 } else {
-                    command::sidebar::toggle()
+                    command::sidebar::toggle(position)
                 }
             }
         },
         Commands::SidebarRun => command::sidebar::run_sidebar(),
         Commands::SidebarSync { window } => command::sidebar::sync(window.as_deref()),
         Commands::SidebarReflow { window } => command::sidebar::reflow(window.as_deref()),
-        Commands::SidebarReflowAll => command::sidebar::reflow_all(),
+        Commands::SidebarReflowAll { exclude } => command::sidebar::reflow_all(exclude.as_deref()),
         Commands::SidebarDaemon => command::sidebar::run_daemon(),
         Commands::Dashboard {
             preview_size,
@@ -1227,6 +1225,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn add_pr_parses_number_and_github_url() {
+        for (value, expected_branch) in [
+            ("190", None),
+            ("https://github.com/raine/workmux/pull/190", Some("main")),
+            (
+                "https://github.example.com/owner/repo/pull/190",
+                Some("enterprise"),
+            ),
+        ] {
+            let mut args = vec!["wm", "add", "--pr", value];
+            if let Some(branch) = expected_branch {
+                args.push(branch);
+            }
+            let cli = Cli::try_parse_from(args).unwrap();
+
+            match cli.command {
+                Commands::Add {
+                    branch_name, pr, ..
+                } => {
+                    assert_eq!(branch_name.as_deref(), expected_branch);
+                    assert_eq!(pr.unwrap().number(), 190);
+                }
+                _ => panic!("expected add command"),
+            }
+        }
+    }
+
+    #[test]
+    fn add_pr_rejects_invalid_url() {
+        let err = match Cli::try_parse_from([
+            "wm",
+            "add",
+            "--pr",
+            "https://github.com/raine/workmux/issues/190",
+        ]) {
+            Ok(_) => panic!("expected invalid PR URL"),
+            Err(err) => err,
+        };
+
+        assert_eq!(err.kind(), ErrorKind::ValueValidation);
+        assert!(err.to_string().contains("full GitHub pull request URL"));
+    }
+
+    #[test]
+    fn sidebar_position_flag_parses_supported_values() {
+        let cli = Cli::try_parse_from(["workmux", "sidebar", "--position", "top"]).unwrap();
+
+        match cli.command {
+            Commands::Sidebar {
+                position, action, ..
+            } => {
+                assert_eq!(position, Some(SidebarPosition::Top));
+                assert!(action.is_none());
+            }
+            _ => panic!("expected sidebar command"),
+        }
+    }
+
+    #[test]
+    fn sidebar_position_flag_rejects_unsupported_values() {
+        let err = match Cli::try_parse_from(["workmux", "sidebar", "--position", "right"]) {
+            Ok(_) => panic!("expected invalid position"),
+            Err(err) => err,
+        };
+
+        assert_eq!(err.kind(), ErrorKind::InvalidValue);
+        assert!(err.to_string().contains("left"));
+        assert!(err.to_string().contains("top"));
+    }
+
+    #[test]
     fn prepare_zsh_base_renames_function_identifiers() {
         let input = concat!(
             "#compdef workmux\n",
@@ -1363,7 +1432,7 @@ mod tests {
         let wrapper = &output[wrapper_start..];
 
         // The handle commands should appear in the case pattern
-        for cmd in ["open", "remove", "close", "merge"] {
+        for cmd in ["open", "remove", "close", "merge", "rebase"] {
             assert!(wrapper.contains(cmd), "Wrapper should handle {cmd}");
         }
         assert!(

@@ -14,10 +14,11 @@ pub mod util;
 pub mod wezterm;
 pub mod zellij;
 
-use anyhow::{Result, anyhow};
-use std::collections::HashSet;
+use anyhow::{Context, Result, anyhow};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::thread;
 use std::time::Duration;
 
 pub use handle::MuxHandle;
@@ -25,7 +26,95 @@ pub use handshake::PaneHandshake;
 pub use tmux::TmuxBackend;
 pub use types::*;
 
-use crate::config::{Config, PaneConfig, SplitDirection};
+use crate::config::{Config, PaneConfig, SplitDirection, WindowPlacement};
+
+pub const STATUS_TARGET_BACKEND_ENV: &str = "WORKMUX_STATUS_BACKEND";
+pub const STATUS_TARGET_INSTANCE_ENV: &str = "WORKMUX_STATUS_INSTANCE";
+pub const STATUS_TARGET_PANE_ENV: &str = "WORKMUX_STATUS_PANE_ID";
+
+fn command_with_status_target(
+    command: &str,
+    backend: &str,
+    instance: &str,
+    pane_id: &str,
+) -> String {
+    format!(
+        "env {}={} {}={} {}={} {}",
+        STATUS_TARGET_BACKEND_ENV,
+        agent::shell_quote(backend),
+        STATUS_TARGET_INSTANCE_ENV,
+        agent::shell_quote(instance),
+        STATUS_TARGET_PANE_ENV,
+        agent::shell_quote(pane_id),
+        command
+    )
+}
+
+fn adoption_targets(
+    records: Vec<WindowOwnershipRecord>,
+    expected_full_name: &str,
+    parent_session: Option<&str>,
+    worktree_path: &Path,
+) -> Vec<OwnedWindowTarget> {
+    let canonical_worktree = crate::util::canon_or_self(worktree_path);
+    let duplicate_prefix = format!("{expected_full_name}-");
+    let mut candidates: HashMap<String, OwnedWindowTarget> = HashMap::new();
+
+    for record in records {
+        if record.token.is_some()
+            || parent_session.is_some_and(|parent| record.session_name != parent)
+        {
+            continue;
+        }
+
+        let name_matches = record.window_name == expected_full_name
+            || record
+                .window_name
+                .strip_prefix(&duplicate_prefix)
+                .is_some_and(|suffix| {
+                    !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+                });
+        if !name_matches {
+            continue;
+        }
+
+        let pane_path = crate::util::canon_or_self(&record.pane_path);
+        if pane_path != canonical_worktree && !pane_path.starts_with(&canonical_worktree) {
+            continue;
+        }
+
+        let is_primary = record.window_name == expected_full_name;
+        candidates
+            .entry(record.window_id.clone())
+            .or_insert_with(|| OwnedWindowTarget {
+                target: WindowTarget::with_id(
+                    record.window_name,
+                    Some(record.session_name),
+                    record.window_id,
+                ),
+                is_primary,
+            });
+    }
+
+    let mut names = HashMap::<String, String>::new();
+    for (window_id, candidate) in &candidates {
+        if names
+            .insert(candidate.target.full_name.clone(), window_id.clone())
+            .is_some_and(|existing_id| existing_id != *window_id)
+        {
+            return Vec::new();
+        }
+    }
+
+    let mut candidates: Vec<_> = candidates.into_values().collect();
+    candidates.sort_by(|a, b| {
+        a.target
+            .full_name
+            .cmp(&b.target.full_name)
+            .then_with(|| a.target.window_id.cmp(&b.target.window_id))
+    });
+    candidates
+}
 
 /// Main trait for terminal multiplexer backends.
 ///
@@ -38,6 +127,44 @@ pub trait Multiplexer: Send + Sync {
 
     /// Check if the multiplexer server is running
     fn is_running(&self) -> Result<bool>;
+
+    fn current_window_id(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    fn rightmost_window_id(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    fn resolve_window_placement_target(
+        &self,
+        placement: WindowPlacement,
+    ) -> Result<Option<String>> {
+        match placement {
+            WindowPlacement::AfterCurrent => self.current_window_id(),
+            WindowPlacement::Rightmost => self.rightmost_window_id(),
+        }
+    }
+
+    fn current_session_id(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    fn shell_close_window_by_id_guard_cmd(&self, id: &str) -> Result<String> {
+        let _ = id;
+        Err(anyhow!(
+            "Closing windows by stable ID is not supported by the {} backend",
+            self.name()
+        ))
+    }
+
+    fn shell_close_session_by_id_guard_cmd(&self, id: &str) -> Result<String> {
+        let _ = id;
+        Err(anyhow!(
+            "Closing sessions by stable ID is not supported by the {} backend",
+            self.name()
+        ))
+    }
 
     /// Get the current pane ID from environment (TMUX_PANE or WEZTERM_PANE)
     fn current_pane_id(&self) -> Option<String>;
@@ -72,16 +199,71 @@ pub trait Multiplexer: Send + Sync {
         ))
     }
 
+    fn supports_window_ownership(&self) -> bool {
+        false
+    }
+
+    fn set_window_ownership(&self, pane_id: &str, token: &str, is_primary: bool) -> Result<()> {
+        let _ = (pane_id, token, is_primary);
+        Ok(())
+    }
+
+    fn owned_window_targets(&self, token: &str) -> Result<Vec<OwnedWindowTarget>> {
+        let _ = token;
+        Ok(Vec::new())
+    }
+
+    fn owned_window_tokens(&self) -> Result<HashSet<String>> {
+        Ok(HashSet::new())
+    }
+
+    fn window_ownership_records(&self) -> Result<Vec<WindowOwnershipRecord>> {
+        Ok(Vec::new())
+    }
+
+    fn resolve_owned_window_targets(
+        &self,
+        token: &str,
+        expected_full_name: &str,
+        parent_session: Option<&str>,
+        worktree_path: &Path,
+    ) -> Result<Vec<OwnedWindowTarget>> {
+        let owned = self.owned_window_targets(token)?;
+        if !owned.is_empty() {
+            return Ok(owned);
+        }
+
+        let adopted = adoption_targets(
+            self.window_ownership_records()?,
+            expected_full_name,
+            parent_session,
+            worktree_path,
+        );
+        for window in &adopted {
+            let window_id = window
+                .target
+                .window_id
+                .as_deref()
+                .expect("adopted windows have stable IDs");
+            self.set_window_ownership(window_id, token, window.is_primary)?;
+        }
+        Ok(adopted)
+    }
+
     /// Switch to a session by prefix and name.
     /// For tmux, this switches the client to the session.
     /// For WezTerm, this may switch to a workspace.
     fn switch_to_session(&self, prefix: &str, name: &str) -> Result<()>;
 
     /// Check if a session exists by its full name.
-    fn session_exists(&self, full_name: &str) -> Result<bool>;
+    fn session_exists(&self, _full_name: &str) -> Result<bool> {
+        Ok(false)
+    }
 
     /// Kill a session by its full name (including prefix).
-    fn kill_session(&self, full_name: &str) -> Result<()>;
+    fn kill_session(&self, _full_name: &str) -> Result<()> {
+        Ok(())
+    }
 
     /// Kill a window by its full name (including prefix)
     fn kill_window(&self, full_name: &str) -> Result<()>;
@@ -170,10 +352,16 @@ pub trait Multiplexer: Send + Sync {
     }
 
     /// Check if a window exists by prefix and name
-    fn window_exists(&self, prefix: &str, name: &str) -> Result<bool>;
+    fn window_exists(&self, prefix: &str, name: &str) -> Result<bool> {
+        let full_name = util::prefixed(prefix, name);
+        self.window_exists_by_full_name(&full_name)
+    }
 
     /// Check if a window exists by its full name
-    fn window_exists_by_full_name(&self, full_name: &str) -> Result<bool>;
+    fn window_exists_by_full_name(&self, full_name: &str) -> Result<bool> {
+        let names = self.get_all_window_names()?;
+        Ok(names.contains(full_name))
+    }
 
     fn window_target_exists(&self, target: &WindowTarget) -> Result<bool> {
         self.window_exists_by_full_name(&target.full_name)
@@ -200,23 +388,53 @@ pub trait Multiplexer: Send + Sync {
     }
 
     /// Get all session names
-    fn get_all_session_names(&self) -> Result<HashSet<String>>;
+    fn get_all_session_names(&self) -> Result<HashSet<String>> {
+        Ok(HashSet::new())
+    }
 
     /// Filter a list of window names, returning only those that still exist
-    fn filter_active_windows(&self, windows: &[String]) -> Result<Vec<String>>;
+    fn filter_active_windows(&self, windows: &[String]) -> Result<Vec<String>> {
+        let all_current = self.get_all_window_names()?;
 
-    /// Find the last window (by index) that starts with the given prefix
-    fn find_last_window_with_prefix(&self, prefix: &str) -> Result<Option<String>>;
-
-    /// Find the last window that belongs to a specific base handle group
-    fn find_last_window_with_base_handle(
-        &self,
-        prefix: &str,
-        base_handle: &str,
-    ) -> Result<Option<String>>;
+        Ok(windows
+            .iter()
+            .filter(|w| all_current.contains(*w))
+            .cloned()
+            .collect())
+    }
 
     /// Wait until all specified windows are closed
-    fn wait_until_windows_closed(&self, full_window_names: &[String]) -> Result<()>;
+    fn wait_until_windows_closed(&self, full_window_names: &[String]) -> Result<()> {
+        if full_window_names.is_empty() {
+            return Ok(());
+        }
+
+        let targets: HashSet<String> = full_window_names.iter().cloned().collect();
+
+        if targets.len() == 1 {
+            println!("Waiting for window '{}' to close...", full_window_names[0]);
+        } else {
+            println!("Waiting for {} windows to close...", targets.len());
+        }
+
+        loop {
+            if !self.is_running()? {
+                return Ok(());
+            }
+
+            let current_windows = self.get_all_window_names()?;
+
+            let any_exists = targets
+                .iter()
+                .any(|target| current_windows.contains(target));
+
+            if !any_exists {
+                return Ok(());
+            }
+
+            thread::sleep(Duration::from_millis(500));
+        }
+    }
 
     /// Wait until the specified session is closed
     fn wait_until_session_closed(&self, full_session_name: &str) -> Result<()>;
@@ -252,6 +470,13 @@ pub trait Multiplexer: Send + Sync {
     /// Respawn a pane with optional command. Returns the (possibly new) pane ID.
     fn respawn_pane(&self, pane_id: &str, cwd: &Path, cmd: Option<&str>) -> Result<String>;
 
+    /// Set a user-facing display name for a pane.
+    ///
+    /// Backends that do not support stable pane names can ignore this.
+    fn set_pane_name(&self, _pane_id: &str, _name: &str) -> Result<()> {
+        Ok(())
+    }
+
     /// Capture the content of a pane
     fn capture_pane(&self, pane_id: &str, lines: u16) -> Option<String>;
 
@@ -264,8 +489,17 @@ pub trait Multiplexer: Send + Sync {
 
     // === Text I/O ===
 
+    /// Send a text fragment to a pane without submitting it.
+    fn send_text_fragment(&self, pane_id: &str, text: &str) -> Result<()>;
+
+    /// Submit the current pane input (Enter).
+    fn send_enter(&self, pane_id: &str) -> Result<()>;
+
     /// Send keys (command + Enter) to a pane
-    fn send_keys(&self, pane_id: &str, command: &str) -> Result<()>;
+    fn send_keys(&self, pane_id: &str, command: &str) -> Result<()> {
+        self.send_text_fragment(pane_id, command)?;
+        self.send_enter(pane_id)
+    }
 
     /// Whether this backend requires focusing a pane before sending input to it.
     /// Defaults to false. Backends like Zellij that can't target unfocused panes
@@ -275,13 +509,29 @@ pub trait Multiplexer: Send + Sync {
     }
 
     /// Send keys to an agent pane, with special handling for Claude's ! prefix
-    fn send_keys_to_agent(&self, pane_id: &str, command: &str, agent: Option<&str>) -> Result<()>;
+    fn send_keys_to_agent(&self, pane_id: &str, command: &str, agent: Option<&str>) -> Result<()> {
+        if agent::resolve_profile(agent).needs_bang_delay() && command.starts_with('!') {
+            self.send_text_fragment(pane_id, "!")?;
+            thread::sleep(Duration::from_millis(50));
+            self.send_text_fragment(pane_id, &command[1..])?;
+            self.send_enter(pane_id)
+        } else {
+            self.send_keys(pane_id, command)
+        }
+    }
 
     /// Send a single key to a pane
     fn send_key(&self, pane_id: &str, key: &str) -> Result<()>;
 
+    /// Paste text to a pane.
+    fn paste_text(&self, pane_id: &str, content: &str) -> Result<()>;
+
     /// Paste multiline content to a pane (using bracketed paste)
-    fn paste_multiline(&self, pane_id: &str, content: &str) -> Result<()>;
+    fn paste_multiline(&self, pane_id: &str, content: &str) -> Result<()> {
+        self.paste_text(pane_id, content)?;
+        thread::sleep(Duration::from_millis(100));
+        self.send_enter(pane_id)
+    }
 
     /// Clear the pane screen. Default is no-op; backends override if needed.
     fn clear_pane(&self, _pane_id: &str) -> Result<()> {
@@ -290,11 +540,20 @@ pub trait Multiplexer: Send + Sync {
 
     // === Shell ===
 
+    /// Fallback shell when `$SHELL` is unset.
+    fn default_shell_fallback(&self) -> &'static str {
+        "/bin/bash"
+    }
+
     /// Get the default shell for new panes
-    fn get_default_shell(&self) -> Result<String>;
+    fn get_default_shell(&self) -> Result<String> {
+        util::default_shell(self.default_shell_fallback())
+    }
 
     /// Create a handshake mechanism for synchronizing shell startup
-    fn create_handshake(&self) -> Result<Box<dyn PaneHandshake>>;
+    fn create_handshake(&self) -> Result<Box<dyn PaneHandshake>> {
+        util::unix_pipe_handshake()
+    }
 
     // === Status ===
 
@@ -349,15 +608,6 @@ pub trait Multiplexer: Send + Sync {
         let mut focus_pane_id: Option<String> = None;
         let mut zoom_pane_id: Option<String> = None;
         let mut pane_ids: Vec<String> = vec![initial_pane_id.to_string()];
-        // Resolve agent name through the agents map
-        let resolved_task_agent = task_agent.map(|a| {
-            config
-                .agents
-                .get(a)
-                .map(|e| e.command.as_str())
-                .unwrap_or(a)
-        });
-        let effective_agent = resolved_task_agent.or(config.agent.as_deref());
         let shell = self.get_default_shell()?;
 
         for (i, pane_config) in panes.iter().enumerate() {
@@ -368,20 +618,19 @@ pub trait Multiplexer: Send + Sync {
                 continue;
             }
 
-            // Resolve command: handle <agent> placeholder and prompt injection
-            let adjusted_command = util::resolve_pane_command(
+            // Resolve command: handle <agent> placeholders and prompt injection
+            let adjusted_command = util::resolve_pane_command_with_config(
                 pane_config.command.as_deref(),
                 options.run_commands,
                 options.prompt_file_path,
                 working_dir,
-                effective_agent,
+                config,
+                task_agent,
                 &shell,
-                config.agent_type.as_deref(),
             );
 
             let pane_id = if let Some(mut resolved) = adjusted_command {
-                // Use per-pane agent if set, otherwise fall back to window-level agent
-                let pane_agent = resolved.effective_agent.as_deref().or(effective_agent);
+                let is_agent_pane = resolved.selected_agent.is_some();
 
                 // Spawn with handshake so we can send the command after shell is ready
                 let handshake = self.create_handshake()?;
@@ -407,29 +656,13 @@ pub trait Multiplexer: Send + Sync {
 
                 handshake.wait()?;
 
-                // Detect if this is an agent pane for sandbox targeting
-                let is_agent_pane = pane_config.command.as_deref().is_some_and(|cmd| {
-                    let matches_configured_agent = effective_agent.is_some_and(|agent_cmd| {
-                        crate::config::is_agent_command(cmd, agent_cmd)
-                            || config
-                                .agent_type
-                                .as_deref()
-                                .is_some_and(|kind| crate::config::is_agent_command(cmd, kind))
-                    });
-                    cmd == "<agent>" || agent::is_known_agent(cmd) || matches_configured_agent
-                });
-
-                // Inject resume/continue flag for agent panes when requested
-                if is_agent_pane {
+                // Inject resume/continue arguments for agent panes when requested
+                if let Some(selected_agent) = resolved.selected_agent.as_mut() {
                     match &options.resume_mode {
                         crate::multiplexer::types::ResumeMode::Continue => {
-                            let profile = agent::resolve_profile_with_type(
-                                pane_agent,
-                                config.agent_type.as_deref(),
-                            );
+                            let profile = selected_agent.profile;
                             if let Some(flag) = profile.continue_flag() {
-                                resolved.command =
-                                    util::inject_skip_permissions_flag(&resolved.command, flag);
+                                selected_agent.command.append_args_fragment(flag);
                             } else {
                                 tracing::warn!(
                                     agent = profile.name(),
@@ -438,17 +671,12 @@ pub trait Multiplexer: Send + Sync {
                             }
                         }
                         crate::multiplexer::types::ResumeMode::ForkSession(session_id) => {
-                            let agent_name =
-                                pane_agent.or(config.agent.as_deref()).unwrap_or("claude");
+                            let agent_name = selected_agent.kind();
                             if let Some(forker) =
                                 crate::multiplexer::conversation::resolve_forker(agent_name)
                             {
-                                let resume_args = forker.resume_args(session_id);
-                                let combined = resume_args.join(" ");
-                                resolved.command = util::inject_skip_permissions_flag(
-                                    &resolved.command,
-                                    &combined,
-                                );
+                                let resume_args = forker.resume_args(session_id, working_dir);
+                                selected_agent.command.args.extend(resume_args);
                             } else {
                                 tracing::warn!(
                                     agent = agent_name,
@@ -467,25 +695,23 @@ pub trait Multiplexer: Send + Sync {
                         crate::config::SandboxTarget::Agent => is_agent_pane,
                     };
                     if should_wrap {
+                        crate::sandbox::notice::show_once();
+
                         // Use worktree_root for mounting, working_dir for cwd
                         let wt_root = options.worktree_root.unwrap_or(working_dir);
 
                         // Inject skip-permissions flag for agent panes only
                         // (sandbox provides the security boundary, so permission
                         // prompts are unnecessary and break autonomous workflow)
-                        let command_to_wrap = if is_agent_pane {
-                            let profile = crate::multiplexer::agent::resolve_profile_with_type(
-                                pane_agent,
-                                config.agent_type.as_deref(),
-                            );
-                            if let Some(flag) = profile.skip_permissions_flag() {
-                                util::inject_skip_permissions_flag(&resolved.command, flag)
+                        let command_to_wrap =
+                            if let Some(selected_agent) = resolved.selected_agent.as_mut() {
+                                if let Some(flag) = selected_agent.profile.skip_permissions_flag() {
+                                    selected_agent.command.prepend_args_fragment(flag);
+                                }
+                                resolved.render_command()
                             } else {
                                 resolved.command.clone()
-                            }
-                        } else {
-                            resolved.command.clone()
-                        };
+                            };
 
                         // Choose backend based on config
                         let wrap_result = match config.sandbox.backend() {
@@ -525,10 +751,21 @@ pub trait Multiplexer: Send + Sync {
                             }
                         }
                     } else {
-                        resolved.command.clone()
+                        resolved.render_command()
                     }
                 } else {
-                    resolved.command.clone()
+                    resolved.render_command()
+                };
+
+                let final_command = if is_agent_pane && self.name() == "zellij" {
+                    command_with_status_target(
+                        &final_command,
+                        self.name(),
+                        &self.instance_id(),
+                        &spawned_id,
+                    )
+                } else {
+                    final_command
                 };
 
                 let _ = self.clear_pane(&spawned_id);
@@ -536,8 +773,10 @@ pub trait Multiplexer: Send + Sync {
 
                 // Set working status for agent panes with injected prompts
                 if resolved.prompt_injected
-                    && agent::resolve_profile_with_type(pane_agent, config.agent_type.as_deref())
-                        .needs_auto_status()
+                    && resolved
+                        .selected_agent
+                        .as_ref()
+                        .is_some_and(|agent| agent.profile.needs_auto_status())
                 {
                     let icon = config.status_icons.working();
                     if config.status_format.unwrap_or(true) {
@@ -573,6 +812,11 @@ pub trait Multiplexer: Send + Sync {
                 pane_ids.push(pane_id.clone());
             }
 
+            if let Some(name) = pane_config.name.as_deref() {
+                self.set_pane_name(&pane_id, name)
+                    .with_context(|| format!("Failed to set pane name '{}'", name))?;
+            }
+
             if pane_config.zoom || pane_config.focus {
                 focus_pane_id = Some(pane_id.clone());
             }
@@ -599,6 +843,13 @@ pub trait Multiplexer: Send + Sync {
         None // Default: can't determine
     }
 
+    /// Get the session/workspace displayed by the active client.
+    ///
+    /// Backends without distinct client context use the current session.
+    fn client_session(&self) -> Option<String> {
+        self.current_session()
+    }
+
     /// Get all window names across ALL sessions/workspaces.
     ///
     /// Default implementation returns same as get_all_window_names() (single session).
@@ -619,10 +870,19 @@ pub trait Multiplexer: Send + Sync {
     /// For WezTerm: mux domain ID or workspace name
     fn instance_id(&self) -> String;
 
+    /// Resolve the backend instance identifier without a fallback identity.
+    ///
+    /// Observation commands use this to avoid treating an unresolved instance
+    /// as an empty agent set. Backends with infallible identities may use the
+    /// default implementation.
+    fn resolve_instance_id(&self) -> Result<String> {
+        Ok(self.instance_id())
+    }
+
     /// Get live pane info including PID and current command.
     ///
-    /// Returns None if pane does not exist. Used during state reconciliation
-    /// to validate stored state against actual pane state.
+    /// Returns None only when the backend can establish that the pane does not
+    /// exist. Query failures and unparseable responses return an error.
     fn get_live_pane_info(&self, pane_id: &str) -> Result<Option<LivePaneInfo>>;
 
     /// Get live pane info for all panes at once (batched query).
@@ -630,6 +890,13 @@ pub trait Multiplexer: Send + Sync {
     /// Returns a HashMap from pane_id to LivePaneInfo. This is more efficient
     /// than calling get_live_pane_info repeatedly when validating many panes.
     fn get_all_live_pane_info(&self) -> Result<std::collections::HashMap<String, LivePaneInfo>>;
+
+    /// Get a live pane snapshot without dropping malformed backend output.
+    fn get_all_live_pane_info_strict(
+        &self,
+    ) -> Result<std::collections::HashMap<String, LivePaneInfo>> {
+        self.get_all_live_pane_info()
+    }
 
     /// Get the server's boot identifier for crash detection.
     ///
@@ -676,7 +943,7 @@ pub trait Multiplexer: Send + Sync {
 /// 1. `$WORKMUX_BACKEND` set → use that backend
 /// 2. `$TMUX` set → tmux
 /// 3. `$WEZTERM_PANE` set → WezTerm
-/// 4. `$ZELLIJ` set → Zellij
+/// 4. `$ZELLIJ`, `$ZELLIJ_PANE_ID`, or `$ZELLIJ_SESSION_NAME` set → Zellij
 /// 5. `$KITTY_WINDOW_ID` set → Kitty
 /// 6. None → defaults to tmux (for backward compatibility)
 ///
@@ -694,10 +961,29 @@ pub fn detect_backend() -> BackendType {
         }
     }
 
+    detect_backend_from_environment()
+}
+
+/// Detect the backend while rejecting an invalid explicit override.
+pub fn detect_backend_strict() -> Result<BackendType> {
+    if let Ok(value) = std::env::var("WORKMUX_BACKEND")
+        && !value.trim().is_empty()
+    {
+        return value.parse().map_err(|_| {
+            anyhow!("invalid WORKMUX_BACKEND={value:?}, expected tmux|wezterm|kitty|zellij")
+        });
+    }
+
+    Ok(detect_backend_from_environment())
+}
+
+fn detect_backend_from_environment() -> BackendType {
     resolve_backend(
         std::env::var("TMUX").is_ok(),
         std::env::var("WEZTERM_PANE").is_ok(),
-        std::env::var("ZELLIJ").is_ok(),
+        std::env::var("ZELLIJ").is_ok()
+            || std::env::var("ZELLIJ_PANE_ID").is_ok()
+            || std::env::var("ZELLIJ_SESSION_NAME").is_ok(),
         std::env::var("KITTY_WINDOW_ID").is_ok(),
     )
 }
@@ -733,9 +1019,87 @@ pub fn create_backend(backend_type: BackendType) -> Arc<dyn Multiplexer> {
     }
 }
 
+pub fn create_backend_for_instance(
+    backend_type: BackendType,
+    instance: &str,
+) -> Arc<dyn Multiplexer> {
+    match backend_type {
+        BackendType::Zellij => Arc::new(zellij::ZellijBackend::for_session(instance)),
+        _ => create_backend(backend_type),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ownership_record(
+        window_id: &str,
+        window_name: &str,
+        session_name: &str,
+        token: Option<&str>,
+        pane_path: &Path,
+    ) -> WindowOwnershipRecord {
+        WindowOwnershipRecord {
+            window_id: window_id.to_string(),
+            window_name: window_name.to_string(),
+            session_name: session_name.to_string(),
+            token: token.map(str::to_string),
+            pane_path: pane_path.to_path_buf(),
+        }
+    }
+
+    #[test]
+    fn adoption_requires_an_untagged_name_and_worktree_path_match() {
+        let temp = tempfile::tempdir().unwrap();
+        let worktree = temp.path().join("worktree");
+        let subdir = worktree.join("src");
+        let other = temp.path().join("other");
+        std::fs::create_dir_all(&subdir).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let records = vec![
+            ownership_record("@1", "wm-work", "main", None, &subdir),
+            ownership_record("@2", "wm-work-2", "main", None, &worktree),
+            ownership_record("@3", "wm-work", "other", None, &worktree),
+            ownership_record("@4", "wm-work", "main", None, &other),
+            ownership_record("@5", "wm-work-3", "main", Some("another"), &worktree),
+        ];
+
+        let targets = adoption_targets(records, "wm-work", Some("main"), &worktree);
+
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].target.window_id.as_deref(), Some("@1"));
+        assert!(targets[0].is_primary);
+        assert_eq!(targets[1].target.window_id.as_deref(), Some("@2"));
+        assert!(!targets[1].is_primary);
+    }
+
+    #[test]
+    fn adoption_rejects_indistinguishable_windows() {
+        let temp = tempfile::tempdir().unwrap();
+        let worktree = temp.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let records = vec![
+            ownership_record("@1", "wm-work", "one", None, &worktree),
+            ownership_record("@2", "wm-work", "two", None, &worktree),
+        ];
+
+        assert!(adoption_targets(records, "wm-work", None, &worktree).is_empty());
+    }
+
+    #[test]
+    fn status_target_command_quotes_identity_values() {
+        assert_eq!(
+            command_with_status_target(
+                "claude --continue",
+                "zellij",
+                "session with spaces",
+                "terminal_7",
+            ),
+            "env WORKMUX_STATUS_BACKEND=zellij WORKMUX_STATUS_INSTANCE='session with spaces' \
+             WORKMUX_STATUS_PANE_ID=terminal_7 claude --continue"
+        );
+    }
 
     #[test]
     fn no_env_defaults_to_tmux() {

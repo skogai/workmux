@@ -13,77 +13,31 @@ verify the state files have the fields needed for reconciliation to work.
 """
 
 import json
+import os
 import shlex
+import shutil
 from pathlib import Path
 
+import pytest
 
 from .conftest import (
     MuxEnvironment,
+    TmuxEnvironment,
     get_window_name,
+    get_worktree_path,
     make_env_script,
     poll_until,
     run_workmux_add,
     wait_for_window_ready,
     write_workmux_config,
 )
-
-
-def get_state_dir(env: MuxEnvironment) -> Path:
-    """Get the workmux state directory for this test environment."""
-    return Path(env.env["XDG_STATE_HOME"]) / "workmux"
-
-
-def get_agents_dir(env: MuxEnvironment) -> Path:
-    """Get the agents state directory."""
-    return get_state_dir(env) / "agents"
-
-
-def list_agent_state_files(env: MuxEnvironment) -> list[Path]:
-    """List all agent state files."""
-    agents_dir = get_agents_dir(env)
-    if not agents_dir.exists():
-        return []
-    return list(agents_dir.glob("*.json"))
-
-
-def read_agent_state(path: Path) -> dict:
-    """Read and parse an agent state file."""
-    return json.loads(path.read_text())
-
-
-def build_status_cmd(
-    env: MuxEnvironment,
-    workmux_exe: Path,
-    status: str,
-    env_vars: dict[str, str] | None = None,
-) -> str:
-    """Build a set-window-status command with proper env vars for test isolation.
-
-    The command runs inside a pane's shell, which doesn't inherit the test's
-    XDG_STATE_HOME. We need to explicitly pass it so state files go to the
-    test's isolated directory.
-
-    Returns a path to a script file (to avoid tmux send-keys line length limits).
-    """
-    command = f"{workmux_exe} set-window-status {status}"
-    script_env = {"XDG_STATE_HOME": env.env["XDG_STATE_HOME"]}
-    if env_vars:
-        script_env.update(env_vars)
-    return make_env_script(env, command, script_env)
-
-
-def build_status_cmd_with_marker(
-    env: MuxEnvironment,
-    workmux_exe: Path,
-    status: str,
-    marker_path: Path,
-    env_vars: dict[str, str] | None = None,
-) -> str:
-    command = f"{workmux_exe} set-window-status {status}; touch {shlex.quote(str(marker_path))}"
-    script_env = {"XDG_STATE_HOME": env.env["XDG_STATE_HOME"]}
-    if env_vars:
-        script_env.update(env_vars)
-    return make_env_script(env, command, script_env)
+from .support.agent_state import (
+    build_status_cmd,
+    build_status_cmd_with_marker,
+    get_agents_dir,
+    list_agent_state_files,
+    read_agent_state,
+)
 
 
 # -----------------------------------------------------------------------------
@@ -158,6 +112,66 @@ def test_set_window_status_disabled_by_env(
 
     assert poll_until(lambda: marker_path.exists(), timeout=5.0)
     assert list_agent_state_files(env) == []
+
+
+@pytest.mark.tmux_only
+def test_set_window_status_without_tmux_env_uses_cwd(
+    mux_server: TmuxEnvironment, workmux_exe_path: Path, mux_repo_path: Path
+):
+    """Codex hooks strip TMUX/TMUX_PANE, so status must resolve the pane by cwd."""
+    env = mux_server
+    branch_name = "feature-status-no-tmux-env"
+    window_name = get_window_name(branch_name)
+
+    write_workmux_config(
+        mux_repo_path,
+        panes=[
+            {"focus": True},
+        ],
+    )
+
+    run_workmux_add(env, workmux_exe_path, mux_repo_path, branch_name)
+    wait_for_window_ready(env, window_name)
+
+    real_tmux = shutil.which("tmux", path=os.environ.get("PATH", ""))
+    assert real_tmux is not None, "tmux binary not found"
+    tmux_wrapper = env.fake_bin_dir / "tmux"
+    tmux_wrapper.write_text(
+        "#!/bin/sh\n"
+        f'exec {shlex.quote(real_tmux)} -S {shlex.quote(str(env.socket_path))} "$@"\n'
+    )
+    tmux_wrapper.chmod(0o755)
+
+    marker_path = env.tmp_path / "status-no-tmux-env-finished"
+    worktree_path = get_worktree_path(mux_repo_path, branch_name)
+    command = (
+        "unset TMUX TMUX_PANE; "
+        f"cd {shlex.quote(str(worktree_path))} && "
+        f"{shlex.quote(str(workmux_exe_path))} set-window-status working; "
+        f"touch {shlex.quote(str(marker_path))}"
+    )
+    status_cmd = make_env_script(
+        env,
+        command,
+        {
+            "HOME": str(env.home_path),
+            "PATH": env.env["PATH"],
+            "XDG_STATE_HOME": env.env["XDG_STATE_HOME"],
+            "WORKMUX_BACKEND": "tmux",
+        },
+    )
+    env.send_keys(window_name, status_cmd)
+
+    assert poll_until(lambda: marker_path.exists(), timeout=5.0)
+    assert poll_until(lambda: len(list_agent_state_files(env)) > 0, timeout=5.0), (
+        "State file not created without TMUX/TMUX_PANE"
+    )
+
+    state = read_agent_state(list_agent_state_files(env)[0])
+    assert state["pane_key"]["backend"] == "tmux"
+    assert state["pane_key"]["instance"] == str(env.socket_path)
+    assert state["workdir"] == str(worktree_path)
+    assert state["status"] == "working"
 
 
 def test_state_file_has_correct_fields(

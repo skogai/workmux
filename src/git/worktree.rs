@@ -281,6 +281,26 @@ pub fn get_worktree_meta_in(handle: &str, key: &str, workdir: Option<&Path>) -> 
     cmd.run_and_capture_stdout().ok().filter(|s| !s.is_empty())
 }
 
+pub fn get_worktree_window_token(handle: &str) -> Option<String> {
+    get_worktree_meta_in(handle, "window-token", None)
+}
+
+pub fn get_worktree_window_token_in(handle: &str, workdir: Option<&Path>) -> Option<String> {
+    get_worktree_meta_in(handle, "window-token", workdir)
+}
+
+pub fn ensure_worktree_window_token_in(handle: &str, workdir: Option<&Path>) -> Result<String> {
+    if let Some(token) = get_worktree_window_token_in(handle, workdir) {
+        return Ok(token);
+    }
+
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).context("Failed to generate worktree window token")?;
+    let token: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    set_worktree_meta_in(handle, "window-token", &token, workdir)?;
+    Ok(token)
+}
+
 pub fn get_worktree_target_window(handle: &str) -> Option<String> {
     get_worktree_target_window_in(handle, None)
 }
@@ -472,95 +492,67 @@ pub fn get_main_worktree_root_in(workdir: Option<&Path>) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support;
+    use std::path::PathBuf;
     use std::process::Command;
-    use std::sync::Mutex;
-
-    static CWD_LOCK: Mutex<()> = Mutex::new(());
-
-    fn run_git(repo: &Path, args: &[&str]) {
-        let output = Command::new("git")
-            .current_dir(repo)
-            .args(args)
-            .output()
-            .expect("git command should run");
-        assert!(
-            output.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    fn init_repo(dir: &Path) {
-        let output = Command::new("git")
-            .args(["init", "-b", "main"])
-            .current_dir(dir)
-            .output()
-            .expect("git init should run");
-        assert!(
-            output.status.success(),
-            "git init failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        run_git(dir, &["config", "user.email", "test@example.com"]);
-        run_git(dir, &["config", "user.name", "Test User"]);
-        std::fs::write(dir.join("README.md"), "test\n").unwrap();
-        run_git(dir, &["add", "README.md"]);
-        run_git(dir, &["commit", "-m", "initial"]);
-    }
 
     #[test]
     fn create_worktree_in_uses_explicit_repo_not_process_cwd() {
-        let _guard = CWD_LOCK.lock().unwrap();
-        let original_cwd = std::env::current_dir().unwrap();
-        let temp = tempfile::tempdir().unwrap();
-        let repo_a = temp.path().join("repo-a");
-        let repo_b = temp.path().join("repo-b");
-        std::fs::create_dir_all(&repo_a).unwrap();
-        std::fs::create_dir_all(&repo_b).unwrap();
-        init_repo(&repo_a);
-        init_repo(&repo_b);
+        const TEST_NAME: &str =
+            "git::worktree::tests::create_worktree_in_uses_explicit_repo_not_process_cwd";
+        if !test_support::is_isolated_child(TEST_NAME) {
+            let temp = tempfile::tempdir().unwrap();
+            let repo_a = temp.path().join("repo-a");
+            let repo_b = temp.path().join("repo-b");
+            std::fs::create_dir_all(&repo_a).unwrap();
+            std::fs::create_dir_all(&repo_b).unwrap();
+            test_support::init_repo(&repo_a);
+            test_support::init_repo(&repo_b);
 
-        std::env::set_current_dir(&repo_a).unwrap();
-        let result = (|| {
-            let worktree_path = temp.path().join("repo-b__worktrees").join("feature");
-            create_worktree_in(
-                &worktree_path,
-                "feature",
-                true,
-                Some("main"),
-                false,
-                Some(&repo_b),
-            )
+            test_support::run_isolated_test(TEST_NAME, &repo_a, &[("WM_TEST_TEMP", temp.path())]);
+            return;
+        }
+
+        println!("{}", test_support::ISOLATED_TEST_CANARY);
+        let temp = std::env::var_os("WM_TEST_TEMP").map(PathBuf::from).unwrap();
+        let repo_a = temp.join("repo-a");
+        let repo_b = temp.join("repo-b");
+        assert_eq!(
+            std::env::current_dir().unwrap(),
+            repo_a.canonicalize().unwrap()
+        );
+
+        let worktree_path = temp.join("repo-b__worktrees").join("feature");
+        create_worktree_in(
+            &worktree_path,
+            "feature",
+            true,
+            Some("main"),
+            false,
+            Some(&repo_b),
+        )
+        .unwrap();
+        set_worktree_meta_in("feature", "mode", "window", Some(&repo_b)).unwrap();
+
+        let repo_b_worktrees = Command::new("git")
+            .current_dir(&repo_b)
+            .args(["worktree", "list", "--porcelain"])
+            .output()
             .unwrap();
-            set_worktree_meta_in("feature", "mode", "window", Some(&repo_b)).unwrap();
+        assert!(repo_b_worktrees.status.success());
+        let repo_b_list = String::from_utf8(repo_b_worktrees.stdout).unwrap();
+        assert!(repo_b_list.contains("branch refs/heads/feature"));
+        assert_eq!(
+            get_worktree_meta_in("feature", "mode", Some(&repo_b)).as_deref(),
+            Some("window")
+        );
 
-            let repo_b_worktrees = Command::new("git")
-                .current_dir(&repo_b)
-                .args(["worktree", "list", "--porcelain"])
-                .output()
-                .unwrap();
-            assert!(repo_b_worktrees.status.success());
-            let repo_b_list = String::from_utf8(repo_b_worktrees.stdout).unwrap();
-            assert!(repo_b_list.contains("branch refs/heads/feature"));
-            assert_eq!(
-                get_worktree_meta_in("feature", "mode", Some(&repo_b)).as_deref(),
-                Some("window")
-            );
-
-            let repo_a_has_branch = Command::new("git")
-                .current_dir(&repo_a)
-                .args(["rev-parse", "--verify", "--quiet", "feature"])
-                .status()
-                .unwrap()
-                .success();
-            assert!(!repo_a_has_branch);
-            assert_eq!(
-                std::env::current_dir().unwrap(),
-                repo_a.canonicalize().unwrap()
-            );
-        })();
-        std::env::set_current_dir(original_cwd).unwrap();
-        result
+        let repo_a_has_branch = Command::new("git")
+            .current_dir(&repo_a)
+            .args(["rev-parse", "--verify", "--quiet", "feature"])
+            .status()
+            .unwrap()
+            .success();
+        assert!(!repo_a_has_branch);
     }
 }

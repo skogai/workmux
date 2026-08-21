@@ -6,9 +6,10 @@
 use anyhow::{Context, Result};
 use console::style;
 use similar::{ChangeTag, TextDiff};
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::agent_setup::Agent;
 
@@ -48,23 +49,38 @@ pub const BUNDLED_SKILLS: &[BundledSkill] = &[
 /// Returns None if the agent doesn't support skills.
 pub fn skills_dir(agent: Agent) -> Option<PathBuf> {
     let home = home::home_dir()?;
+    skills_dir_with_env(agent, &home, |key| std::env::var_os(key))
+}
+
+fn skills_dir_with_env(
+    agent: Agent,
+    home: &Path,
+    get_env: impl Fn(&str) -> Option<OsString>,
+) -> Option<PathBuf> {
     match agent {
         Agent::Claude => {
-            let base = std::env::var_os("CLAUDE_CONFIG_DIR")
+            let base = get_env("CLAUDE_CONFIG_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".claude"));
             Some(base.join("skills"))
         }
         Agent::OpenCode => Some(home.join(".config/opencode/skills")),
+        Agent::Grok => {
+            let base = get_env("GROK_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".grok"));
+            Some(base.join("skills"))
+        }
         Agent::Pi => {
-            let pi_dir = if let Ok(dir) = std::env::var("PI_CODING_AGENT_DIR") {
-                PathBuf::from(dir)
-            } else {
-                home.join(".pi/agent")
-            };
+            let pi_dir = get_env("PI_CODING_AGENT_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".pi/agent"));
             Some(pi_dir.join("skills"))
         }
-        Agent::Codex | Agent::Copilot | Agent::Gemini => None,
+        Agent::Omp => {
+            Some(crate::agent_setup::omp::omp_agent_dir_with_env(home, get_env).join("skills"))
+        }
+        Agent::Antigravity | Agent::Codex | Agent::Copilot | Agent::Gemini => None,
     }
 }
 
@@ -191,6 +207,71 @@ fn print_skill_diff(name: &str, old: &str, new: &str) {
     println!();
 }
 
+/// Remove bundled skills for the given agent.
+///
+/// Only removes skill directories whose contents match the bundled
+/// version exactly. Modified skills are left in place.
+pub fn remove_skills(agent: Agent) -> Result<String> {
+    let Some(base_dir) = skills_dir(agent) else {
+        return Ok(format!("{} does not support skills", agent.name()));
+    };
+    remove_skills_at(base_dir, agent.name())
+}
+
+fn remove_skills_at(base_dir: PathBuf, agent_name: &str) -> Result<String> {
+    if !base_dir.exists() {
+        return Ok(format!(
+            "No skills directory found at {}",
+            base_dir.display()
+        ));
+    }
+
+    let mut removed = 0u32;
+    let mut skipped = 0u32;
+
+    for skill in BUNDLED_SKILLS {
+        let path = base_dir.join(skill.name).join("SKILL.md");
+        if !path.exists() {
+            continue;
+        }
+        match fs::read_to_string(&path) {
+            Ok(content) if content == skill.content => {
+                let dir = path.parent().unwrap();
+                fs::remove_dir_all(dir)?;
+                removed += 1;
+            }
+            Ok(_) => {
+                // User-modified skill, leave it
+                skipped += 1;
+            }
+            Err(_) => continue,
+        }
+    }
+
+    // Remove skills base dir if empty
+    if base_dir.read_dir().is_ok_and(|mut it| it.next().is_none()) {
+        let _ = fs::remove_dir(&base_dir);
+    }
+
+    let mut parts = Vec::new();
+    if removed > 0 {
+        parts.push(format!("{removed} removed"));
+    }
+    if skipped > 0 {
+        parts.push(format!("{skipped} skipped (modified)"));
+    }
+    if removed == 0 && skipped == 0 {
+        parts.push("none found".to_string());
+    }
+
+    Ok(format!(
+        "Skills for {} ({}): {}",
+        agent_name,
+        base_dir.display(),
+        parts.join(", ")
+    ))
+}
+
 fn confirm_overwrite(name: &str) -> Result<bool> {
     let prompt = format!(
         "  Overwrite {}/SKILL.md with bundled version? {}{}{} ",
@@ -262,11 +343,13 @@ mod tests {
         }
         let dir = skills_dir(Agent::Claude).unwrap();
         assert_eq!(dir, PathBuf::from("/tmp/workmux-test-claude-cfg/skills"));
-        unsafe {
-            match prev {
-                Some(v) => std::env::set_var("CLAUDE_CONFIG_DIR", v),
-                None => std::env::remove_var("CLAUDE_CONFIG_DIR"),
-            }
+        match prev {
+            Some(v) => unsafe {
+                std::env::set_var("CLAUDE_CONFIG_DIR", v);
+            },
+            None => unsafe {
+                std::env::remove_var("CLAUDE_CONFIG_DIR");
+            },
         }
     }
 
@@ -278,10 +361,36 @@ mod tests {
 
     #[test]
     fn test_skills_dir_pi() {
-        let dir = skills_dir(Agent::Pi);
-        assert!(dir.is_some());
-        let path = dir.unwrap();
-        assert!(path.ends_with(".pi/agent/skills"));
+        let dir = skills_dir_with_env(Agent::Pi, Path::new("/home/test"), |_| None).unwrap();
+
+        assert_eq!(dir, PathBuf::from("/home/test/.pi/agent/skills"));
+    }
+
+    #[test]
+    fn test_skills_dir_omp() {
+        let dir = skills_dir_with_env(Agent::Omp, Path::new("/home/test"), |_| None).unwrap();
+
+        assert_eq!(dir, PathBuf::from("/home/test/.omp/agent/skills"));
+    }
+
+    #[test]
+    fn test_skills_dir_omp_respects_pi_config_dir() {
+        let dir = skills_dir_with_env(Agent::Omp, Path::new("/home/test"), |key| {
+            (key == "PI_CONFIG_DIR").then(|| OsString::from("custom-omp"))
+        })
+        .unwrap();
+
+        assert_eq!(dir, PathBuf::from("/home/test/custom-omp/agent/skills"));
+    }
+
+    #[test]
+    fn test_skills_dir_omp_respects_pi_coding_agent_dir() {
+        let dir = skills_dir_with_env(Agent::Omp, Path::new("/home/test"), |key| {
+            (key == "PI_CODING_AGENT_DIR").then(|| OsString::from("/tmp/omp-agent"))
+        })
+        .unwrap();
+
+        assert_eq!(dir, PathBuf::from("/tmp/omp-agent/skills"));
     }
 
     #[test]
@@ -303,5 +412,97 @@ mod tests {
         assert!(names.contains(&"coordinator"));
         assert!(names.contains(&"open-pr"));
         assert!(names.contains(&"workmux"));
+    }
+
+    #[test]
+    fn test_remove_skills_none_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skills_base = tmp.path().join("skills");
+        std::fs::create_dir_all(&skills_base).unwrap();
+
+        let result = remove_skills_at(skills_base, "Claude Code").unwrap();
+        assert!(result.contains("none found"));
+    }
+
+    #[test]
+    fn test_remove_skills_removes_bundled_skills() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skills_base = tmp.path().join("skills");
+        std::fs::create_dir_all(&skills_base).unwrap();
+
+        // Write one bundled skill with exact content
+        let skill = &BUNDLED_SKILLS[0];
+        let skill_dir = skills_base.join(skill.name);
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(skill_dir.join("SKILL.md"), skill.content).unwrap();
+
+        let result = remove_skills_at(skills_base, "Claude Code").unwrap();
+        assert!(result.contains("1 removed"));
+        assert!(!skill_dir.exists());
+    }
+
+    #[test]
+    fn test_remove_skills_skips_modified_skills() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skills_base = tmp.path().join("skills");
+        std::fs::create_dir_all(&skills_base).unwrap();
+
+        // Write a modified version of a bundled skill
+        let skill = &BUNDLED_SKILLS[0];
+        let skill_dir = skills_base.join(skill.name);
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(skill_dir.join("SKILL.md"), "modified content").unwrap();
+
+        let result = remove_skills_at(skills_base, "Claude Code").unwrap();
+        assert!(result.contains("1 skipped (modified)"));
+        assert!(skill_dir.exists());
+    }
+
+    #[test]
+    fn test_remove_skills_mixed_bundled_and_modified() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skills_base = tmp.path().join("skills");
+        std::fs::create_dir_all(&skills_base).unwrap();
+
+        // Write first bundled skill exactly (will be removed)
+        let s1 = &BUNDLED_SKILLS[0];
+        let d1 = skills_base.join(s1.name);
+        std::fs::create_dir_all(&d1).unwrap();
+        std::fs::write(d1.join("SKILL.md"), s1.content).unwrap();
+
+        // Write second bundled skill modified (will be skipped)
+        let s2 = &BUNDLED_SKILLS[1];
+        let d2 = skills_base.join(s2.name);
+        std::fs::create_dir_all(&d2).unwrap();
+        std::fs::write(d2.join("SKILL.md"), "modified content").unwrap();
+
+        let result = remove_skills_at(skills_base, "Claude Code").unwrap();
+        assert!(result.contains("1 removed"));
+        assert!(result.contains("1 skipped (modified)"));
+        assert!(!d1.exists());
+        assert!(d2.exists());
+    }
+
+    #[test]
+    fn test_remove_skills_idempotent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skills_base = tmp.path().join("skills");
+        // Dir doesn't exist -- both calls return "No skills directory found"
+        let result1 = remove_skills_at(skills_base.clone(), "Claude Code").unwrap();
+        assert!(
+            result1.contains("No skills directory found"),
+            "result1: {result1}"
+        );
+        let result2 = remove_skills_at(skills_base, "Claude Code").unwrap();
+        assert!(
+            result2.contains("No skills directory found"),
+            "result2: {result2}"
+        );
+    }
+
+    #[test]
+    fn test_remove_skills_unsupported_agent() {
+        let result = remove_skills(Agent::Codex).unwrap();
+        assert!(result.contains("does not support skills"));
     }
 }

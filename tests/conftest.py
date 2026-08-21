@@ -1331,9 +1331,12 @@ def write_workmux_config(
     merge_keep: Optional[bool] = None,
     worktree_naming: Optional[str] = None,
     worktree_prefix: Optional[str] = None,
+    main_branch: Optional[str] = None,
     base_branch: Optional[str] = None,
     prompt_file_only: Optional[bool] = None,
+    window_placement: Optional[str] = None,
     layouts: Optional[Dict[str, Any]] = None,
+    status_icons: Optional[Dict[str, str]] = None,
 ):
     """Creates a .workmux.yaml file from structured data and optionally commits it."""
     # Disable nerdfonts by default to ensure consistent "wm-" prefix in tests,
@@ -1363,10 +1366,16 @@ def write_workmux_config(
         config["worktree_naming"] = worktree_naming
     if worktree_prefix:
         config["worktree_prefix"] = worktree_prefix
+    if main_branch:
+        config["main_branch"] = main_branch
     if base_branch:
         config["base_branch"] = base_branch
     if prompt_file_only is not None:
         config["prompt_file_only"] = prompt_file_only
+    if window_placement is not None:
+        config["window_placement"] = window_placement
+    if status_icons:
+        config["status_icons"] = status_icons
     (repo_path / ".workmux.yaml").write_text(yaml.dump(config))
 
     # If env is provided, commit the config file to avoid uncommitted changes in merge tests
@@ -1392,6 +1401,7 @@ def write_global_workmux_config(
     base_branch: Optional[str] = None,
     merge_keep: Optional[bool] = None,
     agents: Optional[Dict[str, Any]] = None,
+    auto_name: Optional[Dict[str, Any]] = None,
 ) -> Path:
     """Creates the global ~/.config/workmux/config.yaml file within the isolated HOME."""
     config: Dict[str, Any] = {}
@@ -1411,6 +1421,8 @@ def write_global_workmux_config(
         config["merge_keep"] = merge_keep
     if agents is not None:
         config["agents"] = agents
+    if auto_name is not None:
+        config["auto_name"] = auto_name
 
     config_dir = env.home_path / ".config" / "workmux"
     config_dir.mkdir(parents=True, exist_ok=True)
@@ -1508,6 +1520,7 @@ def run_workmux_command(
     working_dir: Optional[Path] = None,
     stdin_input: Optional[str] = None,
     pre_run_env: Optional[dict] = None,
+    timeout: float = 10.0,
 ) -> WorkmuxCommandResult:
     """
     Helper to run a workmux command inside the isolated multiplexer session.
@@ -1524,6 +1537,7 @@ def run_workmux_command(
         working_dir: Optional directory to run the command from (defaults to repo_path)
         stdin_input: Optional text to pipe to the command's stdin
         pre_run_env: Optional dict of environment variables to export before running
+        timeout: Seconds to wait for the command to complete
     """
     scripts_dir = get_scripts_dir(env)
     stdout_file = scripts_dir / "workmux_stdout.txt"
@@ -1572,7 +1586,7 @@ export WORKMUX_TEST=1
     # Execute the script - this keeps the send_keys command short
     env.send_keys("test:", str(script_file), enter=True)
 
-    if not poll_until_file_has_content(exit_code_file, timeout=10.0):
+    if not poll_until_file_has_content(exit_code_file, timeout=timeout):
         # Capture pane content for debugging
         pane_content = env.capture_pane("test") or "(empty)"
         raise AssertionError(
@@ -1779,19 +1793,24 @@ def run_workmux_remove(
     all_flag = "--all " if all else ""
     branch_arg = branch_name if branch_name else ""
     input_cmd = f"echo '{user_input}' | " if user_input else ""
+    started_file: Optional[Path] = None
 
-    # If from_window is specified, we need to change to that window's working directory
     if from_window:
         worktree_path = get_worktree_path(
             repo_path, from_window.replace(DEFAULT_WINDOW_PREFIX, "")
         )
+        started_file = scripts_dir / "workmux_remove_started.txt"
+        if started_file.exists():
+            started_file.unlink()
         remove_script = (
-            f"cd {worktree_path} && "
+            f"echo started > {shlex.quote(str(started_file))}; "
+            f"cd {shlex.quote(str(worktree_path))} && "
             f"{input_cmd}"
-            f"{workmux_exe_path} remove {force_flag}{keep_branch_flag}{gone_flag}{all_flag}{branch_arg} "
-            f"> {stdout_file} 2> {stderr_file}; "
-            f"echo $? > {exit_code_file}"
+            f"{shlex.quote(str(workmux_exe_path))} remove {force_flag}{keep_branch_flag}{gone_flag}{all_flag}{branch_arg} "
+            f"> {shlex.quote(str(stdout_file))} 2> {shlex.quote(str(stderr_file))}; "
+            f"echo $? > {shlex.quote(str(exit_code_file))}"
         )
+        env.send_keys(from_window, remove_script)
     else:
         remove_script = (
             f"cd {repo_path} && "
@@ -1801,7 +1820,33 @@ def run_workmux_remove(
             f"echo $? > {exit_code_file}"
         )
 
-    env.run_shell_background(remove_script)
+        env.run_shell_background(remove_script)
+
+    if from_window:
+        assert started_file is not None
+        assert poll_until_file_has_content(started_file, timeout=5.0), (
+            "workmux remove did not start in target window"
+        )
+        if not expect_fail:
+            assert poll_until(
+                lambda: from_window not in env.list_windows(), timeout=15.0
+            ), "workmux remove did not close the target window"
+            branch_for_path = branch_name or from_window.replace(
+                DEFAULT_WINDOW_PREFIX, ""
+            )
+            worktree_path = get_worktree_path(repo_path, branch_for_path)
+            assert poll_until(lambda: not worktree_path.exists(), timeout=15.0), (
+                "workmux remove did not remove the worktree"
+            )
+            if not keep_branch:
+                assert poll_until(
+                    lambda: branch_for_path
+                    not in env.run_command(
+                        ["git", "branch", "--list", branch_for_path], cwd=repo_path
+                    ).stdout,
+                    timeout=15.0,
+                ), "workmux remove did not delete the branch"
+            return
 
     # Wait for command to complete (longer timeout for --gone which runs git fetch)
     assert poll_until_file_has_content(exit_code_file, timeout=15.0), (

@@ -18,9 +18,10 @@ pub const DOCKERFILE_CODEX: &str = include_str!("../../docker/Dockerfile.codex")
 pub const DOCKERFILE_GEMINI: &str = include_str!("../../docker/Dockerfile.gemini");
 pub const DOCKERFILE_OPENCODE: &str = include_str!("../../docker/Dockerfile.opencode");
 pub const DOCKERFILE_PI: &str = include_str!("../../docker/Dockerfile.pi");
+pub const DOCKERFILE_OMP: &str = include_str!("../../docker/Dockerfile.omp");
 
 /// Known agents that have pre-built images.
-pub const KNOWN_AGENTS: &[&str] = &["claude", "codex", "gemini", "opencode", "pi"];
+pub const KNOWN_AGENTS: &[&str] = &["claude", "codex", "gemini", "opencode", "pi", "omp"];
 
 /// Get the agent-specific Dockerfile content, or None for unknown agents.
 pub fn dockerfile_for_agent(agent: &str) -> Option<&'static str> {
@@ -30,6 +31,7 @@ pub fn dockerfile_for_agent(agent: &str) -> Option<&'static str> {
         "gemini" => Some(DOCKERFILE_GEMINI),
         "opencode" => Some(DOCKERFILE_OPENCODE),
         "pi" => Some(DOCKERFILE_PI),
+        "omp" => Some(DOCKERFILE_OMP),
         _ => None,
     }
 }
@@ -226,6 +228,32 @@ pub fn ensure_image_ready(config: &SandboxConfig, image: &str) -> Result<()> {
     Ok(())
 }
 
+fn apple_container_supports_read_only_path(help: &str) -> bool {
+    help.contains("--read-only-path")
+}
+
+/// Validate that the selected runtime can enforce the Git metadata mount boundary.
+pub fn validate_git_metadata_boundary(runtime: SandboxRuntime) -> Result<()> {
+    if runtime != SandboxRuntime::AppleContainer {
+        return Ok(());
+    }
+    let output = Command::new(runtime.binary_name())
+        .args(["run", "--help"])
+        .output()
+        .context("Failed to inspect Apple Container capabilities")?;
+    let help = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if !output.status.success() || !apple_container_supports_read_only_path(&help) {
+        anyhow::bail!(
+            "This Apple Container build lacks --read-only-path, which Workmux requires to protect host Git control files. Upgrade Apple Container or use Docker or Podman."
+        );
+    }
+    Ok(())
+}
+
 /// Build the argument list for a `docker run` command.
 ///
 /// Returns the full arg vector (excluding the runtime binary name itself).
@@ -246,6 +274,437 @@ pub fn build_docker_run_args(
     shim_host_dir: Option<&Path>,
     network_deny: bool,
 ) -> Result<Vec<String>> {
+    build_docker_run_args_inner(
+        command,
+        config,
+        agent,
+        worktree_root,
+        pane_cwd,
+        extra_envs,
+        shim_host_dir,
+        network_deny,
+        None,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn build_docker_run_args_with_state_dir(
+    command: &str,
+    config: &SandboxConfig,
+    agent: &str,
+    worktree_root: &Path,
+    pane_cwd: &Path,
+    extra_envs: &[(&str, &str)],
+    shim_host_dir: Option<&Path>,
+    network_deny: bool,
+    state_root: &Path,
+) -> Result<Vec<String>> {
+    build_docker_run_args_inner(
+        command,
+        config,
+        agent,
+        worktree_root,
+        pane_cwd,
+        extra_envs,
+        shim_host_dir,
+        network_deny,
+        Some(state_root),
+    )
+}
+
+fn push_bind_path(args: &mut Vec<String>, path: &Path, read_only: bool) {
+    args.push("--mount".to_string());
+    let mut mount = format!(
+        "type=bind,source={},target={}",
+        path.display(),
+        path.display()
+    );
+    if read_only {
+        mount.push_str(",readonly");
+    }
+    args.push(mount);
+}
+
+fn push_read_only_path(args: &mut Vec<String>, runtime: SandboxRuntime, path: &Path) {
+    if runtime == SandboxRuntime::AppleContainer {
+        args.push("--read-only-path".to_string());
+        args.push(path.to_string_lossy().into_owned());
+    } else {
+        push_bind_path(args, path, true);
+    }
+}
+
+fn git_private_state_dir(worktree: &Path, state_root: Option<&Path>) -> Result<PathBuf> {
+    let canonical = worktree.canonicalize()?;
+    let key = crate::sandbox::pi::path_hash(&canonical);
+    let root = match state_root {
+        Some(root) => root.to_path_buf(),
+        None => crate::xdg::state_dir()?.join("container"),
+    };
+    let path = root.join(format!("git-{key}"));
+    std::fs::create_dir_all(&path)?;
+    Ok(path)
+}
+
+fn collect_worktree_git_pointers(worktree: &Path) -> Result<Vec<PathBuf>> {
+    fn visit(dir: &Path, pointers: &mut Vec<PathBuf>) -> Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            let metadata = std::fs::symlink_metadata(&path)?;
+            if metadata.file_type().is_symlink() {
+                continue;
+            }
+            if path.file_name() == Some(std::ffi::OsStr::new(".git")) {
+                if metadata.is_file() {
+                    pointers.push(path);
+                }
+                continue;
+            }
+            if metadata.is_dir() {
+                visit(&path, pointers)?;
+            }
+        }
+        Ok(())
+    }
+
+    let mut pointers = Vec::new();
+    visit(worktree, &mut pointers)?;
+    Ok(pointers)
+}
+
+fn config_include_paths(config: &Path) -> Result<Vec<PathBuf>> {
+    fn visit(
+        config: &Path,
+        visited: &mut std::collections::HashSet<PathBuf>,
+        paths: &mut Vec<PathBuf>,
+    ) -> Result<()> {
+        let config = config.canonicalize()?;
+        if !visited.insert(config.clone()) {
+            return Ok(());
+        }
+        let output = crate::git::unattended_git(None)?
+            .args([
+                "config",
+                "--file",
+                config.to_string_lossy().as_ref(),
+                "--get-regexp",
+                "^include.*\\.path$",
+            ])
+            .output()?;
+        if !output.status.success() && output.status.code() != Some(1) {
+            anyhow::bail!(
+                "Failed to inspect Git config includes in {}",
+                config.display()
+            );
+        }
+        for line in String::from_utf8(output.stdout)?.lines() {
+            let Some((_, value)) = line.split_once(char::is_whitespace) else {
+                continue;
+            };
+            if value.contains(['*', '?', '[', '%']) {
+                anyhow::bail!("Git config include path cannot be protected safely: {value}");
+            }
+            let include = if let Some(rest) = value.strip_prefix("~/") {
+                home::home_dir()
+                    .context("Could not resolve home directory for Git config include")?
+                    .join(rest)
+            } else {
+                let path = Path::new(value);
+                if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    config.parent().unwrap_or(Path::new("/")).join(path)
+                }
+            };
+            if !include.is_file() {
+                anyhow::bail!(
+                    "Git config include target must exist before sandbox startup: {}",
+                    include.display()
+                );
+            }
+            paths.push(include.clone());
+            visit(&include, visited, paths)?;
+        }
+
+        let executable_output = crate::git::unattended_git(None)?
+            .args([
+                "config",
+                "--file",
+                config.to_string_lossy().as_ref(),
+                "--get-regexp",
+                "^(core\\.(hooksPath|fsmonitor)|diff\\..*\\.(command|textconv)|filter\\..*\\.(clean|smudge|process)|merge\\..*\\.driver)$",
+            ])
+            .output()?;
+        if !executable_output.status.success() && executable_output.status.code() != Some(1) {
+            anyhow::bail!(
+                "Failed to inspect executable Git config in {}",
+                config.display()
+            );
+        }
+        for line in String::from_utf8(executable_output.stdout)?.lines() {
+            let Some((key, value)) = line.split_once(char::is_whitespace) else {
+                continue;
+            };
+            if key.eq_ignore_ascii_case("core.fsmonitor") && matches!(value, "true" | "false") {
+                continue;
+            }
+            let token = value
+                .trim_start_matches('!')
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches(['\'', '"']);
+            if token.is_empty() || token.contains(['$', '`', '%']) {
+                continue;
+            }
+            let candidate = Path::new(token);
+            let candidate = if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                config.parent().unwrap_or(Path::new("/")).join(candidate)
+            };
+            if candidate.exists() {
+                paths.push(candidate);
+            }
+        }
+        Ok(())
+    }
+
+    let mut paths = Vec::new();
+    visit(config, &mut std::collections::HashSet::new(), &mut paths)?;
+    Ok(paths)
+}
+
+fn ensure_policy_file(path: &Path) -> Result<()> {
+    if path.exists() {
+        let metadata = std::fs::symlink_metadata(path)?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            anyhow::bail!("Git policy path must be a regular file: {}", path.display());
+        }
+        #[cfg(unix)]
+        if metadata.nlink() > 1 {
+            anyhow::bail!(
+                "Git policy files must not have hard links: {}",
+                path.display()
+            );
+        }
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, b"")?;
+    Ok(())
+}
+
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+
+fn protect_writable_git_root(
+    args: &mut Vec<String>,
+    runtime: SandboxRuntime,
+    root: &Path,
+    full_git_dir: bool,
+    private: &Path,
+    config_index: &mut usize,
+) -> Result<()> {
+    if full_git_dir {
+        for directory in ["hooks", "info", "objects/info", "modules", "worktrees"] {
+            let path = root.join(directory);
+            std::fs::create_dir_all(&path)?;
+            let metadata = std::fs::symlink_metadata(&path)?;
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                anyhow::bail!("Git policy path must be a directory: {}", path.display());
+            }
+            push_read_only_path(args, runtime, &path);
+        }
+    }
+
+    let names: &[&str] = if full_git_dir {
+        &["config", "config.worktree", "gitdir", "commondir"]
+    } else {
+        &["config.worktree", "gitdir", "commondir"]
+    };
+    for name in names {
+        let path = root.join(name);
+        if *name == "config" || *name == "config.worktree" {
+            ensure_policy_file(&path)?;
+            if runtime != SandboxRuntime::AppleContainer {
+                let snapshot = private.join(format!("config-{}", *config_index));
+                *config_index += 1;
+                crate::git::snapshot_local_config(&path, &snapshot)?;
+                push_bind_path(args, &snapshot, true);
+                let last = args.last_mut().expect("mount argument");
+                *last = last.replace(
+                    &format!("target={}", snapshot.display()),
+                    &format!("target={}", path.display()),
+                );
+            } else {
+                push_read_only_path(args, runtime, &path);
+            }
+        } else if path.exists() {
+            ensure_policy_file(&path)?;
+            push_read_only_path(args, runtime, &path);
+        }
+    }
+    Ok(())
+}
+
+fn module_git_roots(common_dir: &Path) -> Result<Vec<PathBuf>> {
+    fn visit(path: &Path, roots: &mut Vec<PathBuf>) -> Result<()> {
+        if !path.is_dir() {
+            return Ok(());
+        }
+        let is_root = path.join("config").is_file()
+            || (path.join("HEAD").is_file() && path.join("objects").is_dir());
+        if is_root {
+            roots.push(path.to_path_buf());
+        }
+        let children = if is_root {
+            path.join("modules")
+        } else {
+            path.to_path_buf()
+        };
+        if children.is_dir() {
+            for entry in std::fs::read_dir(children)? {
+                let child = entry?.path();
+                if child.is_dir() {
+                    visit(&child, roots)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    let mut roots = Vec::new();
+    let modules = common_dir.join("modules");
+    if modules.is_dir() {
+        for entry in std::fs::read_dir(modules)? {
+            let child = entry?.path();
+            if child.is_dir() {
+                visit(&child, &mut roots)?;
+            }
+        }
+    }
+    Ok(roots)
+}
+
+fn add_git_metadata_boundary(
+    args: &mut Vec<String>,
+    runtime: SandboxRuntime,
+    worktree: &Path,
+    state_root: Option<&Path>,
+) -> Result<()> {
+    let identity = match crate::git::RepositoryIdentity::discover(worktree) {
+        Ok(identity) => identity,
+        Err(error) => {
+            #[cfg(test)]
+            {
+                let _ = error;
+                return Ok(());
+            }
+            #[cfg(not(test))]
+            return Err(error.context("Refusing to sandbox a worktree with invalid Git metadata"));
+        }
+    };
+    if identity.is_bare || identity.admin_dir == identity.common_dir {
+        anyhow::bail!("Container sandboxes require a linked Git worktree");
+    }
+    let private = git_private_state_dir(worktree, state_root)?;
+
+    for pointer in collect_worktree_git_pointers(&identity.worktree)? {
+        push_read_only_path(args, runtime, &pointer);
+    }
+
+    if runtime == SandboxRuntime::AppleContainer {
+        push_read_only_path(args, runtime, &identity.common_dir);
+    }
+    for path in [
+        identity.common_dir.join("objects"),
+        identity.common_dir.join("refs"),
+        identity.common_dir.join("logs"),
+        identity.common_dir.join("rr-cache"),
+        identity.admin_dir.clone(),
+    ] {
+        if path.exists() {
+            push_bind_path(args, &path, false);
+        }
+    }
+
+    let common_object_info = identity.common_dir.join("objects/info");
+    if common_object_info.exists() {
+        push_read_only_path(args, runtime, &common_object_info);
+    }
+
+    let module_roots = module_git_roots(&identity.common_dir)?;
+    for root in &module_roots {
+        push_bind_path(args, root, false);
+    }
+
+    let mut config_index = 0;
+    protect_writable_git_root(
+        args,
+        runtime,
+        &identity.admin_dir,
+        false,
+        &private,
+        &mut config_index,
+    )?;
+    for root in &module_roots {
+        protect_writable_git_root(args, runtime, root, true, &private, &mut config_index)?;
+    }
+
+    let common_config = identity.common_dir.join("config");
+    ensure_policy_file(&common_config)?;
+    for include in config_include_paths(&common_config)? {
+        if include.starts_with(&identity.worktree) || include.starts_with(&identity.common_dir) {
+            push_read_only_path(args, runtime, &include);
+        }
+    }
+    if runtime != SandboxRuntime::AppleContainer {
+        let snapshot = private.join(format!("config-{config_index}"));
+        crate::git::snapshot_local_config(&common_config, &snapshot)?;
+        args.push("--mount".to_string());
+        args.push(format!(
+            "type=bind,source={},target={},readonly",
+            snapshot.display(),
+            common_config.display()
+        ));
+    }
+
+    Ok(())
+}
+
+fn podman_uses_remote_connection() -> bool {
+    !cfg!(target_os = "linux")
+        || std::env::var_os("CONTAINER_HOST").is_some()
+        || std::env::var_os("CONTAINER_CONNECTION").is_some()
+}
+
+fn validate_oci_runtime_support(runtime: SandboxRuntime, podman_remote: bool) -> Result<()> {
+    if runtime == SandboxRuntime::Podman && podman_remote {
+        anyhow::bail!(
+            "sandbox.container.oci_runtime is not supported by remote Podman; \
+             podman run --runtime is available only with local Podman on Linux. \
+             Use sandbox.container.runtime: docker, connect to local Podman, or \
+             unset sandbox.container.oci_runtime."
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_docker_run_args_inner(
+    command: &str,
+    config: &SandboxConfig,
+    agent: &str,
+    worktree_root: &Path,
+    pane_cwd: &Path,
+    extra_envs: &[(&str, &str)],
+    shim_host_dir: Option<&Path>,
+    network_deny: bool,
+    state_root: Option<&Path>,
+) -> Result<Vec<String>> {
     let image = config.resolved_image(agent);
     let worktree_root_str = worktree_root.to_string_lossy();
     let pane_cwd_str = pane_cwd.to_string_lossy();
@@ -253,14 +712,27 @@ pub fn build_docker_run_args(
     let uid = unsafe { libc::getuid() };
     let gid = unsafe { libc::getgid() };
 
+    let runtime = config.runtime();
+
     let mut args = Vec::new();
 
     // Base command (no runtime name -- caller prepends that)
     args.push("run".to_string());
+
+    // Optional VM/sandboxed OCI runtime. Apple Container manages its own VM
+    // and has no `--runtime` concept. Remote Podman does not expose its local
+    // engine's `--runtime` flag, so reject the setting instead of silently
+    // running under a different isolation boundary.
+    if let Some(oci_runtime) = config.container.oci_runtime()
+        && runtime != SandboxRuntime::AppleContainer
+    {
+        validate_oci_runtime_support(runtime, podman_uses_remote_connection())?;
+        args.push("--runtime".to_string());
+        args.push(oci_runtime.to_string());
+    }
+
     args.push("--rm".to_string());
     args.push("-it".to_string());
-
-    let runtime = config.runtime();
 
     // Resource limits: user config overrides runtime default.
     // Apple Container VMs default to 1 GB RAM which is too low for most workloads.
@@ -302,6 +774,33 @@ pub fn build_docker_run_args(
     for dev in devices {
         args.push("--device".to_string());
         args.push(dev.to_arg());
+    }
+
+    // Extra capabilities / security options (global-only). Applied in both
+    // network modes. Primary use: docker-in-docker under `oci_runtime: kata`,
+    // where `--privileged` cannot be used and the guest VM remains the isolation
+    // boundary. Permissive values weaken host-kernel container isolation when
+    // used without a VM-based OCI runtime. Apple Container doesn't accept
+    // Docker/Podman `--cap-add`/`--security-opt`, so they're omitted there.
+    if runtime != SandboxRuntime::AppleContainer {
+        if config.container.cap_add().iter().any(|cap| {
+            matches!(
+                cap.to_ascii_uppercase().as_str(),
+                "ALL" | "SYS_ADMIN" | "CAP_SYS_ADMIN"
+            )
+        }) {
+            anyhow::bail!(
+                "sandbox.container.cap_add cannot grant SYS_ADMIN or ALL while host Git metadata is mounted"
+            );
+        }
+        for cap in config.container.cap_add() {
+            args.push("--cap-add".to_string());
+            args.push(cap.clone());
+        }
+        for opt in config.container.security_opt() {
+            args.push("--security-opt".to_string());
+            args.push(opt.clone());
+        }
     }
 
     if network_deny {
@@ -368,27 +867,34 @@ pub fn build_docker_run_args(
             }
         };
         if let Some(main_git) = gitdir_path.ancestors().nth(2) {
-            // Mount the .git directory for git operations
-            args.push("--mount".to_string());
-            args.push(format!(
-                "type=bind,source={},target={}",
-                main_git.display(),
-                main_git.display()
-            ));
-
-            // Mount the main worktree to resolve symlinks pointing there
-            // (e.g., CLAUDE.local.md -> ../../main-worktree/CLAUDE.local.md)
+            // The main worktree is present only as a symlink target. The nested
+            // common directory mount provides the Git data that guest commands update.
             if let Some(main_worktree) = main_git.parent() {
                 args.push("--mount".to_string());
                 args.push(format!(
-                    "type=bind,source={},target={}",
+                    "type=bind,source={},target={},readonly",
                     main_worktree.display(),
                     main_worktree.display()
                 ));
                 main_worktree_path = Some(main_worktree.to_path_buf());
             }
+
+            args.push("--mount".to_string());
+            let read_only = if runtime == SandboxRuntime::AppleContainer {
+                ""
+            } else {
+                ",readonly"
+            };
+            args.push(format!(
+                "type=bind,source={},target={}{}",
+                main_git.display(),
+                main_git.display(),
+                read_only
+            ));
         }
     }
+
+    add_git_metadata_boundary(&mut args, runtime, worktree_root, state_root)?;
 
     // Mask configured files out of the worktree mounts by bind-mounting
     // /dev/null over them. Must come AFTER the worktree AND main-worktree
@@ -473,8 +979,40 @@ pub fn build_docker_run_args(
     }
 
     // Extra mounts from config
-    for mount in config.extra_mounts() {
+    let extra_mounts = config.extra_mounts();
+    let git_identity = crate::git::RepositoryIdentity::discover(worktree_root).ok();
+    for mount in extra_mounts {
         let (host, guest, read_only) = mount.resolve()?;
+        if !read_only {
+            if let Some(git_identity) = &git_identity {
+                let protected = [
+                    git_identity.dot_git.as_path(),
+                    git_identity.admin_dir.as_path(),
+                    git_identity.common_dir.as_path(),
+                ];
+                if protected
+                    .iter()
+                    .any(|path| guest.starts_with(path) || path.starts_with(&guest))
+                {
+                    anyhow::bail!(
+                        "Writable extra mount at {} overlaps protected Git metadata",
+                        guest.display()
+                    );
+                }
+            }
+            let socket_name = host
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if matches!(
+                socket_name,
+                "docker.sock" | "podman.sock" | "containerd.sock"
+            ) {
+                anyhow::bail!(
+                    "Writable container-engine sockets are incompatible with the Git metadata boundary"
+                );
+            }
+        }
         let mut mount_arg = format!(
             "type=bind,source={},target={}",
             host.display(),
@@ -538,6 +1076,7 @@ pub fn build_docker_run_args(
             "codex" => "/home/user/.codex",
             "opencode" => "/tmp/.local/share/opencode",
             "pi" => "/tmp/.pi/agent",
+            "omp" => "/tmp/.omp/agent",
             _ => unreachable!(), // resolved_agent_config_dir returns None for unknown agents
         };
         let _ = std::fs::create_dir_all(&config_dir);
@@ -566,7 +1105,10 @@ pub fn build_docker_run_args(
                 slug::slugify(basename),
                 crate::sandbox::pi::path_hash(&canonical)
             );
-            let state_dir = crate::xdg::state_dir()?.join("container").join(cache_key);
+            let state_dir = match state_root {
+                Some(root) => root.join("container").join(&cache_key),
+                None => crate::xdg::state_dir()?.join("container").join(cache_key),
+            };
             std::fs::create_dir_all(&state_dir)?;
             let overlay = crate::sandbox::pi::pi_bin_overlay_dir(&state_dir)?;
             args.push("--mount".to_string());
@@ -693,8 +1235,8 @@ pub fn wrap_for_container(
     worktree_root: &Path,
     pane_cwd: &Path,
 ) -> Result<String> {
-    // Strip the single leading space that rewrite_agent_command adds for
-    // shell history prevention -- not needed for the supervisor.
+    // Strip the leading history-prevention space before passing the command to
+    // the sandbox supervisor.
     let command = command.strip_prefix(' ').unwrap_or(command);
 
     let mut parts = format!(
@@ -712,7 +1254,7 @@ pub fn wrap_for_container(
 
     parts.push_str(&format!(" -- '{}'", shell_escape(command)));
 
-    // Prefix with space to prevent shell history entry (same as rewrite_agent_command)
+    // Prefix with space to prevent shell history entry.
     Ok(format!(" {}", parts))
 }
 
@@ -762,6 +1304,39 @@ mod tests {
     use super::*;
     use crate::config::{ContainerConfig, ContainerDevice, SandboxConfig, SandboxRuntime};
 
+    fn linked_worktree() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let main = temp.path().join("main");
+        let worktree = temp.path().join("worktree");
+        std::fs::create_dir(&main).unwrap();
+        let run = |args: &[&str], cwd: &Path| {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(cwd)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        run(&["init", "-q"], &main);
+        run(&["config", "user.name", "Test"], &main);
+        run(&["config", "user.email", "test@example.com"], &main);
+        std::fs::write(main.join("tracked"), "base").unwrap();
+        run(&["add", "."], &main);
+        run(&["commit", "-qm", "base"], &main);
+        assert!(
+            Command::new("git")
+                .args(["worktree", "add", "-qb", "topic"])
+                .arg(&worktree)
+                .current_dir(&main)
+                .status()
+                .unwrap()
+                .success()
+        );
+        (temp, main, worktree)
+    }
+
     fn make_config() -> SandboxConfig {
         SandboxConfig {
             enabled: Some(true),
@@ -775,20 +1350,263 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_build_args_basic() {
-        let config = make_config();
-        let args = build_docker_run_args(
+    fn test_sandbox_config(excluded_files: Vec<String>) -> SandboxConfig {
+        SandboxConfig {
+            enabled: Some(true),
+            container: ContainerConfig {
+                runtime: Some(SandboxRuntime::Docker),
+                excluded_files: Some(excluded_files),
+                ..Default::default()
+            },
+            image: Some("test-image:latest".to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn test_build_run_args_result_for_worktree(
+        worktree: &Path,
+        config: &SandboxConfig,
+        network_deny: bool,
+    ) -> Result<Vec<String>> {
+        build_docker_run_args(
             "claude",
-            &config,
+            config,
             "claude",
+            worktree,
+            worktree,
+            &[],
+            None,
+            network_deny,
+        )
+    }
+
+    fn test_build_run_args_result(
+        config: &SandboxConfig,
+        network_deny: bool,
+    ) -> Result<Vec<String>> {
+        test_build_run_args_result_for_worktree(Path::new("/tmp/project"), config, network_deny)
+    }
+
+    fn test_build_args(worktree: &Path, config: &SandboxConfig) -> Vec<String> {
+        test_build_run_args_result_for_worktree(worktree, config, false).unwrap()
+    }
+
+    fn sandbox_config(
+        runtime: SandboxRuntime,
+        configure: impl FnOnce(&mut ContainerConfig),
+    ) -> SandboxConfig {
+        let mut container = ContainerConfig {
+            runtime: Some(runtime),
+            ..Default::default()
+        };
+        configure(&mut container);
+        SandboxConfig {
+            enabled: Some(true),
+            container,
+            image: Some("test-image:latest".to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn test_build_run_args(config: &SandboxConfig, network_deny: bool) -> Vec<String> {
+        test_build_run_args_result(config, network_deny).unwrap()
+    }
+
+    fn test_build_run_args_for_agent(agent: &str, config: &SandboxConfig) -> Vec<String> {
+        build_docker_run_args(
+            agent,
+            config,
+            agent,
             Path::new("/tmp/project"),
             Path::new("/tmp/project"),
             &[],
             None,
             false,
         )
+        .unwrap()
+    }
+
+    fn test_build_run_args_for_agent_with_state(
+        agent: &str,
+        config: &SandboxConfig,
+        state_root: &Path,
+    ) -> Vec<String> {
+        build_docker_run_args_with_state_dir(
+            agent,
+            config,
+            agent,
+            Path::new("/tmp/project"),
+            Path::new("/tmp/project"),
+            &[],
+            None,
+            false,
+            state_root,
+        )
+        .unwrap()
+    }
+
+    fn agent_sandbox_config(runtime: SandboxRuntime) -> SandboxConfig {
+        SandboxConfig {
+            enabled: Some(true),
+            container: ContainerConfig {
+                runtime: Some(runtime),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn agent_sandbox_config_with_dir(runtime: SandboxRuntime, dir: &Path) -> SandboxConfig {
+        SandboxConfig {
+            agent_config_dir: Some(dir.join("{agent}").to_string_lossy().to_string()),
+            ..agent_sandbox_config(runtime)
+        }
+    }
+
+    fn test_build_deny_args() -> Vec<String> {
+        test_build_run_args(&make_config(), true)
+    }
+
+    fn find_flag_value<'a>(args: &'a [String], flag: &str) -> Vec<&'a str> {
+        args.windows(2)
+            .filter(|w| w[0] == flag)
+            .map(|w| w[1].as_str())
+            .collect()
+    }
+
+    fn assert_flag_eq(args: &[String], flag: &str, expected: &str) {
+        let values = find_flag_value(args, flag);
+        assert_eq!(
+            values.as_slice(),
+            [expected],
+            "expected single {flag}={expected}, got: {values:?} in {args:?}"
+        );
+    }
+
+    fn assert_agent_credential_mount(
+        args: &[String],
+        expected_target: Option<&str>,
+        excluded: &[&str],
+    ) {
+        let args_str = args.join(" ");
+        if let Some(target) = expected_target {
+            assert!(
+                args_str.contains(&format!("target={target}")),
+                "expected credential mount target={target}, got: {args_str}"
+            );
+        }
+        for item in excluded {
+            assert!(
+                !args_str.contains(item),
+                "unexpected credential mount {item}, got: {args_str}"
+            );
+        }
+    }
+
+    #[test]
+    fn docker_mounts_git_policy_separately_from_writable_data() {
+        let (temp, main, worktree) = linked_worktree();
+        let identity = crate::git::RepositoryIdentity::discover(&worktree).unwrap();
+        let submodule_worktree = worktree.join("vendor/submodule");
+        std::fs::create_dir_all(&submodule_worktree).unwrap();
+        let submodule_worktree = submodule_worktree.canonicalize().unwrap();
+        let submodule_admin = identity.common_dir.join("modules/vendor/submodule");
+        std::fs::create_dir_all(submodule_admin.join("hooks")).unwrap();
+        std::fs::write(
+            submodule_worktree.join(".git"),
+            format!("gitdir: {}\n", submodule_admin.display()),
+        )
         .unwrap();
+        std::fs::write(submodule_admin.join("config"), "[core]\n\tbare = false\n").unwrap();
+        let config = sandbox_config(SandboxRuntime::Docker, |_| {});
+        let args = build_docker_run_args_with_state_dir(
+            "true",
+            &config,
+            "claude",
+            &worktree,
+            &worktree,
+            &[],
+            None,
+            false,
+            temp.path(),
+        )
+        .unwrap();
+        let joined = args.join("\n");
+        assert!(joined.contains(&format!("target={},readonly", identity.dot_git.display())));
+        assert!(joined.contains(&format!(
+            "target={},readonly",
+            identity.admin_dir.join("gitdir").display()
+        )));
+        assert!(joined.contains(&format!(
+            "target={},readonly",
+            identity.admin_dir.join("commondir").display()
+        )));
+        assert!(joined.contains(&format!(
+            "target={},readonly",
+            main.canonicalize().unwrap().display()
+        )));
+        assert!(joined.contains(&format!(
+            "target={}",
+            identity.common_dir.join("config").display()
+        )));
+        assert!(!joined.contains(&format!(
+            "source={},target={}",
+            identity.common_dir.join("config").display(),
+            identity.common_dir.join("config").display()
+        )));
+        assert!(joined.contains(&format!(
+            "target={},readonly",
+            submodule_worktree.join(".git").display()
+        )));
+        assert!(joined.contains(&format!(
+            "target={}",
+            submodule_admin.join("config").display()
+        )));
+        assert!(joined.contains(&format!(
+            "target={},readonly",
+            submodule_admin.join("hooks").display()
+        )));
+    }
+
+    #[test]
+    fn apple_container_marks_git_policy_paths_read_only() {
+        let (temp, _main, worktree) = linked_worktree();
+        let config = sandbox_config(SandboxRuntime::AppleContainer, |_| {});
+        let args = build_docker_run_args_with_state_dir(
+            "true",
+            &config,
+            "claude",
+            &worktree,
+            &worktree,
+            &[],
+            None,
+            false,
+            temp.path(),
+        )
+        .unwrap();
+        let identity = crate::git::RepositoryIdentity::discover(&worktree).unwrap();
+        for protected in [
+            identity.dot_git.clone(),
+            identity.common_dir.clone(),
+            identity.admin_dir.join("gitdir"),
+            identity.admin_dir.join("commondir"),
+            identity.admin_dir.join("config.worktree"),
+            identity.common_dir.join("objects/info"),
+        ] {
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair[0] == "--read-only-path"
+                        && pair[1] == protected.to_string_lossy()),
+                "missing {} in {args:?}",
+                protected.display()
+            );
+        }
+    }
+
+    #[test]
+    fn test_build_args_basic() {
+        let config = make_config();
+        let args = test_build_args(Path::new("/tmp/project"), &config);
 
         assert!(args.contains(&"run".to_string()));
         assert!(args.contains(&"--rm".to_string()));
@@ -800,19 +1618,128 @@ mod tests {
     }
 
     #[test]
+    fn test_oci_runtime_inserted_after_run() {
+        let config = sandbox_config(SandboxRuntime::Docker, |c| {
+            c.oci_runtime = Some("kata".to_string());
+        });
+        let args = test_build_run_args(&config, false);
+
+        assert_eq!(args[0], "run");
+        assert_eq!(args[1], "--runtime");
+        assert_eq!(args[2], "kata");
+    }
+
+    #[test]
+    fn test_oci_runtime_absent_by_default() {
+        let config = sandbox_config(SandboxRuntime::Docker, |_| {});
+        let args = test_build_run_args(&config, false);
+
+        assert!(
+            find_flag_value(&args, "--runtime").is_empty(),
+            "no --runtime should be added when oci_runtime is unset, got: {args:?}"
+        );
+    }
+
+    #[test]
+    fn test_remote_podman_rejects_oci_runtime() {
+        let err = validate_oci_runtime_support(SandboxRuntime::Podman, true)
+            .expect_err("remote Podman must reject oci_runtime");
+        assert!(err.to_string().contains("remote Podman"));
+
+        assert!(validate_oci_runtime_support(SandboxRuntime::Podman, false).is_ok());
+        assert!(validate_oci_runtime_support(SandboxRuntime::Docker, true).is_ok());
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn test_oci_runtime_rejected_for_podman_on_remote_platform() {
+        let config = sandbox_config(SandboxRuntime::Podman, |c| {
+            c.oci_runtime = Some("crun".to_string());
+        });
+        let err = test_build_run_args_result(&config, false)
+            .expect_err("Podman is remote on non-Linux platforms");
+
+        assert!(err.to_string().contains("remote Podman"));
+    }
+
+    #[test]
+    fn test_cap_add_and_security_opt_emitted() {
+        let config = sandbox_config(SandboxRuntime::Docker, |c| {
+            c.cap_add = Some(vec!["NET_BIND_SERVICE".to_string()]);
+            c.security_opt = Some(vec!["seccomp=unconfined".to_string()]);
+        });
+        let args = test_build_run_args(&config, false);
+
+        assert_eq!(
+            find_flag_value(&args, "--cap-add"),
+            vec!["NET_BIND_SERVICE"]
+        );
+        assert_eq!(
+            find_flag_value(&args, "--security-opt"),
+            vec!["seccomp=unconfined"]
+        );
+
+        let unsafe_config = sandbox_config(SandboxRuntime::Docker, |c| {
+            c.cap_add = Some(vec!["ALL".to_string()]);
+        });
+        assert!(test_build_run_args_result(&unsafe_config, false).is_err());
+    }
+
+    #[test]
+    fn test_cap_add_and_security_opt_absent_by_default() {
+        let config = sandbox_config(SandboxRuntime::Docker, |_| {});
+        let args = test_build_run_args(&config, false);
+
+        assert!(
+            find_flag_value(&args, "--cap-add").is_empty(),
+            "no --cap-add when cap_add is unset, got: {args:?}"
+        );
+        assert!(
+            find_flag_value(&args, "--security-opt").is_empty(),
+            "no --security-opt when security_opt is unset, got: {args:?}"
+        );
+    }
+
+    #[test]
+    fn test_oci_runtime_omitted_on_apple_container() {
+        // Apple Container has no `--runtime` concept and would misread the
+        // value (e.g. treat `kata` as an Apple-native plugin), so a globally
+        // configured oci_runtime must be dropped rather than passed through.
+        let config = sandbox_config(SandboxRuntime::AppleContainer, |c| {
+            c.oci_runtime = Some("kata".to_string());
+        });
+        let args = test_build_run_args(&config, false);
+
+        assert!(
+            find_flag_value(&args, "--runtime").is_empty(),
+            "--runtime must be omitted on Apple Container, got: {args:?}"
+        );
+    }
+
+    #[test]
+    fn test_cap_add_and_security_opt_omitted_on_apple_container() {
+        // Apple Container does not accept Docker/Podman `--cap-add` /
+        // `--security-opt`; they must be dropped rather than passed through.
+        let config = sandbox_config(SandboxRuntime::AppleContainer, |c| {
+            c.cap_add = Some(vec!["ALL".to_string()]);
+            c.security_opt = Some(vec!["seccomp=unconfined".to_string()]);
+        });
+        let args = test_build_run_args(&config, false);
+
+        assert!(
+            find_flag_value(&args, "--cap-add").is_empty(),
+            "--cap-add must be omitted on Apple Container, got: {args:?}"
+        );
+        assert!(
+            find_flag_value(&args, "--security-opt").is_empty(),
+            "--security-opt must be omitted on Apple Container, got: {args:?}"
+        );
+    }
+
+    #[test]
     fn test_excluded_files_default_empty() {
         let config = make_config();
-        let args = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            Path::new("/tmp/project"),
-            Path::new("/tmp/project"),
-            &[],
-            None,
-            false,
-        )
-        .unwrap();
+        let args = test_build_args(Path::new("/tmp/project"), &config);
 
         assert!(
             !args.iter().any(|a| a.contains("source=/dev/null")),
@@ -825,28 +1752,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join(".env"), "SECRET=1").unwrap();
 
-        let config = SandboxConfig {
-            enabled: Some(true),
-            container: ContainerConfig {
-                runtime: Some(SandboxRuntime::Docker),
-                excluded_files: Some(vec![".env".to_string()]),
-                ..Default::default()
-            },
-            image: Some("test-image:latest".to_string()),
-            ..Default::default()
-        };
+        let config = test_sandbox_config(vec![".env".to_string()]);
 
-        let args = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            tmp.path(),
-            tmp.path(),
-            &[],
-            None,
-            false,
-        )
-        .unwrap();
+        let args = test_build_args(tmp.path(), &config);
 
         let env_abs = tmp.path().join(".env");
         let expected = format!(
@@ -864,28 +1772,9 @@ mod tests {
     fn test_excluded_files_skips_missing() {
         let tmp = tempfile::tempdir().unwrap();
 
-        let config = SandboxConfig {
-            enabled: Some(true),
-            container: ContainerConfig {
-                runtime: Some(SandboxRuntime::Docker),
-                excluded_files: Some(vec![".env".to_string()]),
-                ..Default::default()
-            },
-            image: Some("test-image:latest".to_string()),
-            ..Default::default()
-        };
+        let config = test_sandbox_config(vec![".env".to_string()]);
 
-        let args = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            tmp.path(),
-            tmp.path(),
-            &[],
-            None,
-            false,
-        )
-        .unwrap();
+        let args = test_build_args(tmp.path(), &config);
 
         assert!(
             !args.iter().any(|a| a.contains("source=/dev/null")),
@@ -901,28 +1790,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join(".env"), "SECRET=1").unwrap();
 
-        let config = SandboxConfig {
-            enabled: Some(true),
-            container: ContainerConfig {
-                runtime: Some(SandboxRuntime::AppleContainer),
-                excluded_files: Some(vec![".env".to_string()]),
-                ..Default::default()
-            },
-            image: Some("test-image:latest".to_string()),
-            ..Default::default()
-        };
+        let config = sandbox_config(SandboxRuntime::AppleContainer, |c| {
+            c.excluded_files = Some(vec![".env".to_string()]);
+        });
 
-        let err = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            tmp.path(),
-            tmp.path(),
-            &[],
-            None,
-            false,
-        )
-        .expect_err("expected hard error when excluded_files is set on apple-container");
+        let err = test_build_run_args_result_for_worktree(tmp.path(), &config, false)
+            .expect_err("expected hard error when excluded_files is set on apple-container");
 
         let msg = format!("{err}");
         assert!(
@@ -960,19 +1833,9 @@ mod tests {
         // Secret lives only in the main worktree.
         std::fs::write(main.join(".env"), "SECRET=1").unwrap();
 
-        let config = SandboxConfig {
-            enabled: Some(true),
-            container: ContainerConfig {
-                runtime: Some(SandboxRuntime::Docker),
-                excluded_files: Some(vec![".env".to_string()]),
-                ..Default::default()
-            },
-            image: Some("test-image:latest".to_string()),
-            ..Default::default()
-        };
+        let config = test_sandbox_config(vec![".env".to_string()]);
 
-        let args =
-            build_docker_run_args("claude", &config, "claude", &wt, &wt, &[], None, false).unwrap();
+        let args = test_build_args(&wt, &config);
 
         let main_env = main.join(".env");
         let expected_main = format!(
@@ -1006,19 +1869,9 @@ mod tests {
 
         std::fs::write(main.join(".env"), "SECRET=1").unwrap();
 
-        let config = SandboxConfig {
-            enabled: Some(true),
-            container: ContainerConfig {
-                runtime: Some(SandboxRuntime::Docker),
-                excluded_files: Some(vec![".env".to_string()]),
-                ..Default::default()
-            },
-            image: Some("test-image:latest".to_string()),
-            ..Default::default()
-        };
+        let config = test_sandbox_config(vec![".env".to_string()]);
 
-        let args =
-            build_docker_run_args("claude", &config, "claude", &wt, &wt, &[], None, false).unwrap();
+        let args = test_build_args(&wt, &config);
 
         // The joined path preserves `..`, but critically it is absolute
         // (anchored at the worktree root) so Docker can resolve it.
@@ -1069,28 +1922,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join(".aws")).unwrap();
 
-        let config = SandboxConfig {
-            enabled: Some(true),
-            container: ContainerConfig {
-                runtime: Some(SandboxRuntime::Docker),
-                excluded_files: Some(vec![".aws".to_string()]),
-                ..Default::default()
-            },
-            image: Some("test-image:latest".to_string()),
-            ..Default::default()
-        };
+        let config = test_sandbox_config(vec![".aws".to_string()]);
 
-        let args = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            tmp.path(),
-            tmp.path(),
-            &[],
-            None,
-            false,
-        )
-        .unwrap();
+        let args = test_build_args(tmp.path(), &config);
 
         assert!(
             !args.iter().any(|a| a.contains("source=/dev/null")),
@@ -1107,28 +1941,9 @@ mod tests {
         std::fs::write(tmp.path().join("my..env"), "SECRET=1").unwrap();
         std::fs::write(tmp.path().join("foo..bar"), "SECRET=2").unwrap();
 
-        let config = SandboxConfig {
-            enabled: Some(true),
-            container: ContainerConfig {
-                runtime: Some(SandboxRuntime::Docker),
-                excluded_files: Some(vec!["my..env".to_string(), "foo..bar".to_string()]),
-                ..Default::default()
-            },
-            image: Some("test-image:latest".to_string()),
-            ..Default::default()
-        };
+        let config = test_sandbox_config(vec!["my..env".to_string(), "foo..bar".to_string()]);
 
-        let args = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            tmp.path(),
-            tmp.path(),
-            &[],
-            None,
-            false,
-        )
-        .unwrap();
+        let args = test_build_args(tmp.path(), &config);
 
         let my_env = tmp.path().join("my..env");
         let foo_bar = tmp.path().join("foo..bar");
@@ -1158,31 +1973,12 @@ mod tests {
         let outside = tmp.path().parent().unwrap().join("outside-secret");
         let _ = std::fs::write(&outside, "SECRET=1");
 
-        let config = SandboxConfig {
-            enabled: Some(true),
-            container: ContainerConfig {
-                runtime: Some(SandboxRuntime::Docker),
-                excluded_files: Some(vec![
-                    "../outside-secret".to_string(),
-                    "/etc/passwd".to_string(),
-                ]),
-                ..Default::default()
-            },
-            image: Some("test-image:latest".to_string()),
-            ..Default::default()
-        };
+        let config = test_sandbox_config(vec![
+            "../outside-secret".to_string(),
+            "/etc/passwd".to_string(),
+        ]);
 
-        let args = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            tmp.path(),
-            tmp.path(),
-            &[],
-            None,
-            false,
-        )
-        .unwrap();
+        let args = test_build_args(tmp.path(), &config);
 
         let _ = std::fs::remove_file(&outside);
 
@@ -1214,26 +2010,8 @@ mod tests {
 
     #[test]
     fn test_build_args_docker_includes_add_host() {
-        let config = SandboxConfig {
-            enabled: Some(true),
-            container: ContainerConfig {
-                runtime: Some(SandboxRuntime::Docker),
-                ..Default::default()
-            },
-            image: Some("test-image:latest".to_string()),
-            ..Default::default()
-        };
-        let args = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            Path::new("/tmp/project"),
-            Path::new("/tmp/project"),
-            &[],
-            None,
-            false,
-        )
-        .unwrap();
+        let config = make_config();
+        let args = test_build_args(Path::new("/tmp/project"), &config);
 
         assert!(args.contains(&"--add-host".to_string()));
         assert!(args.contains(&"host.docker.internal:host-gateway".to_string()));
@@ -1241,52 +2019,16 @@ mod tests {
 
     #[test]
     fn test_build_args_podman_omits_add_host() {
-        let config = SandboxConfig {
-            enabled: Some(true),
-            container: ContainerConfig {
-                runtime: Some(SandboxRuntime::Podman),
-                ..Default::default()
-            },
-            image: Some("test-image:latest".to_string()),
-            ..Default::default()
-        };
-        let args = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            Path::new("/tmp/project"),
-            Path::new("/tmp/project"),
-            &[],
-            None,
-            false,
-        )
-        .unwrap();
+        let config = sandbox_config(SandboxRuntime::Podman, |_| {});
+        let args = test_build_run_args(&config, false);
 
         assert!(!args.contains(&"--add-host".to_string()));
     }
 
     #[test]
     fn test_build_args_runtime_not_in_args() {
-        let config = SandboxConfig {
-            enabled: Some(true),
-            container: ContainerConfig {
-                runtime: Some(SandboxRuntime::Podman),
-                ..Default::default()
-            },
-            image: Some("test-image:latest".to_string()),
-            ..Default::default()
-        };
-        let args = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            Path::new("/tmp/project"),
-            Path::new("/tmp/project"),
-            &[],
-            None,
-            false,
-        )
-        .unwrap();
+        let config = sandbox_config(SandboxRuntime::Podman, |_| {});
+        let args = test_build_run_args(&config, false);
 
         assert!(!args.contains(&"podman".to_string()));
         assert!(!args.contains(&"docker".to_string()));
@@ -1387,6 +2129,7 @@ mod tests {
         assert!(dockerfile_for_agent("gemini").is_some());
         assert!(dockerfile_for_agent("opencode").is_some());
         assert!(dockerfile_for_agent("pi").is_some());
+        assert!(dockerfile_for_agent("omp").is_some());
     }
 
     #[test]
@@ -1421,27 +2164,9 @@ mod tests {
     fn test_build_args_extra_mounts_readonly() {
         use crate::config::ExtraMount;
 
-        let config = SandboxConfig {
-            enabled: Some(true),
-            container: ContainerConfig {
-                runtime: Some(SandboxRuntime::Docker),
-                ..Default::default()
-            },
-            image: Some("test-image:latest".to_string()),
-            extra_mounts: Some(vec![ExtraMount::Path("/tmp/notes".to_string())]),
-            ..Default::default()
-        };
-        let args = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            Path::new("/tmp/project"),
-            Path::new("/tmp/project"),
-            &[],
-            None,
-            false,
-        )
-        .unwrap();
+        let mut config = sandbox_config(SandboxRuntime::Docker, |_| {});
+        config.extra_mounts = Some(vec![ExtraMount::Path("/tmp/notes".to_string())]);
+        let args = test_build_run_args(&config, false);
 
         let args_str = args.join(" ");
         assert!(args_str.contains("type=bind,source=/tmp/notes,target=/tmp/notes,readonly"));
@@ -1451,131 +2176,100 @@ mod tests {
     fn test_build_args_extra_mounts_writable_with_guest_path() {
         use crate::config::ExtraMount;
 
-        let config = SandboxConfig {
-            enabled: Some(true),
-            container: ContainerConfig {
-                runtime: Some(SandboxRuntime::Docker),
-                ..Default::default()
-            },
-            image: Some("test-image:latest".to_string()),
-            extra_mounts: Some(vec![ExtraMount::Spec {
-                host_path: "/tmp/data".to_string(),
-                guest_path: Some("/mnt/data".to_string()),
-                writable: Some(true),
-            }]),
-            ..Default::default()
-        };
-        let args = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            Path::new("/tmp/project"),
-            Path::new("/tmp/project"),
-            &[],
-            None,
-            false,
-        )
-        .unwrap();
+        let mut config = sandbox_config(SandboxRuntime::Docker, |_| {});
+        config.extra_mounts = Some(vec![ExtraMount::Spec {
+            host_path: "/tmp/data".to_string(),
+            guest_path: Some("/mnt/data".to_string()),
+            writable: Some(true),
+        }]);
+        let args = test_build_run_args(&config, false);
 
         let args_str = args.join(" ");
         assert!(args_str.contains("type=bind,source=/tmp/data,target=/mnt/data"));
-        // Should NOT contain readonly
+        // Readonly stays absent.
         assert!(!args_str.contains("/tmp/data,target=/mnt/data,readonly"));
     }
 
     #[test]
-    fn test_build_args_gemini_agent_credential_mount() {
-        let config = make_config();
-        let args = build_docker_run_args(
-            "gemini",
+    fn writable_extra_mount_cannot_overlap_git_metadata() {
+        use crate::config::ExtraMount;
+
+        let (temp, _main, worktree) = linked_worktree();
+        let identity = crate::git::RepositoryIdentity::discover(&worktree).unwrap();
+        let mut config = sandbox_config(SandboxRuntime::Docker, |_| {});
+        config.extra_mounts = Some(vec![ExtraMount::Spec {
+            host_path: identity.common_dir.to_string_lossy().into_owned(),
+            guest_path: Some(identity.common_dir.to_string_lossy().into_owned()),
+            writable: Some(true),
+        }]);
+        let error = build_docker_run_args_with_state_dir(
+            "claude",
             &config,
-            "gemini",
-            Path::new("/tmp/project"),
-            Path::new("/tmp/project"),
+            "claude",
+            &worktree,
+            &worktree,
             &[],
             None,
             false,
+            temp.path(),
         )
-        .unwrap();
+        .expect_err("writable mount must not shadow Git policy mounts");
+        assert!(
+            error
+                .to_string()
+                .contains("overlaps protected Git metadata"),
+            "unexpected error: {error:#}"
+        );
+    }
 
-        let args_str = args.join(" ");
-        // Gemini agent should mount ~/.gemini to /tmp/.gemini
-        assert!(args_str.contains("target=/tmp/.gemini"));
-        // Gemini agent should NOT have Claude-specific mounts
-        assert!(!args_str.contains("target=/tmp/.claude.json"));
-        assert!(!args_str.contains("target=/tmp/.claude,"));
-        assert!(!args_str.contains("/home/user/.codex"));
+    #[test]
+    fn test_build_args_gemini_agent_credential_mount() {
+        let args = test_build_run_args_for_agent("gemini", &make_config());
+        assert_agent_credential_mount(
+            &args,
+            Some("/tmp/.gemini"),
+            &[
+                "target=/tmp/.claude.json",
+                "target=/tmp/.claude,",
+                "/home/user/.codex",
+            ],
+        );
     }
 
     #[test]
     fn test_build_args_codex_agent_credential_mount() {
-        let config = make_config();
-        let args = build_docker_run_args(
-            "codex",
-            &config,
-            "codex",
-            Path::new("/tmp/project"),
-            Path::new("/tmp/project"),
-            &[],
-            None,
-            false,
-        )
-        .unwrap();
-
-        let args_str = args.join(" ");
-        // Codex agent should mount ~/.codex to /home/user/.codex (matches CODEX_HOME)
-        assert!(args_str.contains("target=/home/user/.codex"));
-        // CODEX_HOME set to avoid "Refusing to create helper binaries under temporary dir" warning
-        assert!(args_str.contains("CODEX_HOME=/home/user/.codex"));
-        // Codex agent should NOT have Claude-specific mounts
-        assert!(!args_str.contains("target=/tmp/.claude.json"));
-        assert!(!args_str.contains("target=/tmp/.gemini"));
+        let args = test_build_run_args_for_agent("codex", &make_config());
+        assert_agent_credential_mount(
+            &args,
+            Some("/home/user/.codex"),
+            &["target=/tmp/.claude.json", "target=/tmp/.gemini"],
+        );
+        assert!(args.iter().any(|a| a == "CODEX_HOME=/home/user/.codex"));
     }
 
     #[test]
     fn test_build_args_opencode_agent_credential_mount() {
-        let config = make_config();
-        let args = build_docker_run_args(
-            "opencode",
-            &config,
-            "opencode",
-            Path::new("/tmp/project"),
-            Path::new("/tmp/project"),
-            &[],
-            None,
-            false,
-        )
-        .unwrap();
-
-        let args_str = args.join(" ");
-        // OpenCode agent should mount ~/.local/share/opencode to /tmp/.local/share/opencode
-        assert!(args_str.contains("target=/tmp/.local/share/opencode"));
-        // OpenCode agent should NOT have Claude-specific mounts
-        assert!(!args_str.contains("target=/tmp/.claude.json"));
-        assert!(!args_str.contains("target=/tmp/.gemini"));
+        let args = test_build_run_args_for_agent("opencode", &make_config());
+        assert_agent_credential_mount(
+            &args,
+            Some("/tmp/.local/share/opencode"),
+            &["target=/tmp/.claude.json", "target=/tmp/.gemini"],
+        );
     }
 
     #[test]
     fn test_build_args_unknown_agent_no_credential_mount() {
-        let config = make_config();
-        let args = build_docker_run_args(
-            "unknown-agent",
-            &config,
-            "unknown-agent",
-            Path::new("/tmp/project"),
-            Path::new("/tmp/project"),
-            &[],
+        let args = test_build_run_args_for_agent("unknown-agent", &make_config());
+        assert_agent_credential_mount(
+            &args,
             None,
-            false,
-        )
-        .unwrap();
-
-        let args_str = args.join(" ");
-        // Unknown agent should NOT have any agent credential mounts
-        assert!(!args_str.contains("target=/tmp/.claude"));
-        assert!(!args_str.contains("target=/tmp/.gemini"));
-        assert!(!args_str.contains("/home/user/.codex"));
-        assert!(!args_str.contains("target=/tmp/.local/share/opencode"));
+            &[
+                "target=/tmp/.claude",
+                "target=/tmp/.gemini",
+                "/home/user/.codex",
+                "target=/tmp/.local/share/opencode",
+            ],
+        );
     }
 
     #[test]
@@ -1588,17 +2282,7 @@ mod tests {
             agent_config_dir: Some(tmp.path().join("{agent}").to_string_lossy().to_string()),
             ..make_config()
         };
-        let args = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            Path::new("/tmp/project"),
-            Path::new("/tmp/project"),
-            &[],
-            None,
-            false,
-        )
-        .unwrap();
+        let args = test_build_run_args(&config, false);
 
         let args_str = args.join(" ");
         assert!(args_str.contains(&format!(
@@ -1611,18 +2295,7 @@ mod tests {
 
     #[test]
     fn test_build_args_network_deny_has_cap_net_admin() {
-        let config = make_config();
-        let args = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            Path::new("/tmp/project"),
-            Path::new("/tmp/project"),
-            &[],
-            None,
-            true, // network_deny
-        )
-        .unwrap();
+        let args = test_build_deny_args();
 
         assert!(args.contains(&"--cap-add=NET_ADMIN".to_string()));
         assert!(args.contains(&"--security-opt".to_string()));
@@ -1631,18 +2304,7 @@ mod tests {
 
     #[test]
     fn test_build_args_network_deny_no_user_flag() {
-        let config = make_config();
-        let args = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            Path::new("/tmp/project"),
-            Path::new("/tmp/project"),
-            &[],
-            None,
-            true,
-        )
-        .unwrap();
+        let args = test_build_deny_args();
 
         // Deny mode should NOT have --user (container starts as root)
         assert!(!args.contains(&"--user".to_string()));
@@ -1650,18 +2312,7 @@ mod tests {
 
     #[test]
     fn test_build_args_network_deny_has_target_uid_gid() {
-        let config = make_config();
-        let args = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            Path::new("/tmp/project"),
-            Path::new("/tmp/project"),
-            &[],
-            None,
-            true,
-        )
-        .unwrap();
+        let args = test_build_deny_args();
 
         let args_str = args.join(" ");
         assert!(args_str.contains("WM_TARGET_UID="));
@@ -1670,18 +2321,7 @@ mod tests {
 
     #[test]
     fn test_build_args_network_deny_wraps_with_network_init() {
-        let config = make_config();
-        let args = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            Path::new("/tmp/project"),
-            Path::new("/tmp/project"),
-            &[],
-            None,
-            true,
-        )
-        .unwrap();
+        let args = test_build_deny_args();
 
         // Command should be: image network-init.sh sh -c <command>
         let image_idx = args.iter().position(|a| a == "test-image:latest").unwrap();
@@ -1693,18 +2333,7 @@ mod tests {
 
     #[test]
     fn test_build_args_network_deny_path_includes_sbin() {
-        let config = make_config();
-        let args = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            Path::new("/tmp/project"),
-            Path::new("/tmp/project"),
-            &[],
-            None,
-            true,
-        )
-        .unwrap();
+        let args = test_build_deny_args();
 
         let path_arg = args.iter().find(|a| a.starts_with("PATH=")).unwrap();
         assert!(
@@ -1717,17 +2346,7 @@ mod tests {
     #[test]
     fn test_build_args_allow_mode_path_no_sbin() {
         let config = make_config();
-        let args = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            Path::new("/tmp/project"),
-            Path::new("/tmp/project"),
-            &[],
-            None,
-            false,
-        )
-        .unwrap();
+        let args = test_build_args(Path::new("/tmp/project"), &config);
 
         let path_arg = args.iter().find(|a| a.starts_with("PATH=")).unwrap();
         assert!(
@@ -1739,26 +2358,8 @@ mod tests {
 
     #[test]
     fn test_build_args_network_deny_podman_no_keep_id() {
-        let config = SandboxConfig {
-            enabled: Some(true),
-            container: ContainerConfig {
-                runtime: Some(SandboxRuntime::Podman),
-                ..Default::default()
-            },
-            image: Some("test-image:latest".to_string()),
-            ..Default::default()
-        };
-        let args = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            Path::new("/tmp/project"),
-            Path::new("/tmp/project"),
-            &[],
-            None,
-            true,
-        )
-        .unwrap();
+        let config = sandbox_config(SandboxRuntime::Podman, |_| {});
+        let args = test_build_run_args(&config, true);
 
         // Deny mode should NOT use --userns=keep-id
         assert!(!args.contains(&"--userns=keep-id".to_string()));
@@ -1767,17 +2368,7 @@ mod tests {
     #[test]
     fn test_build_args_allow_mode_no_cap_net_admin() {
         let config = make_config();
-        let args = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            Path::new("/tmp/project"),
-            Path::new("/tmp/project"),
-            &[],
-            None,
-            false,
-        )
-        .unwrap();
+        let args = test_build_args(Path::new("/tmp/project"), &config);
 
         // Allow mode should have --user and no --cap-add
         assert!(args.contains(&"--user".to_string()));
@@ -1797,26 +2388,8 @@ mod tests {
 
     #[test]
     fn test_build_args_apple_container_omits_docker_podman_flags() {
-        let config = SandboxConfig {
-            enabled: Some(true),
-            container: ContainerConfig {
-                runtime: Some(SandboxRuntime::AppleContainer),
-                ..Default::default()
-            },
-            image: Some("test-image:latest".to_string()),
-            ..Default::default()
-        };
-        let args = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            Path::new("/tmp/project"),
-            Path::new("/tmp/project"),
-            &[],
-            None,
-            false,
-        )
-        .unwrap();
+        let config = sandbox_config(SandboxRuntime::AppleContainer, |_| {});
+        let args = test_build_run_args(&config, false);
 
         // Should NOT have Docker's --add-host
         assert!(!args.contains(&"--add-host".to_string()));
@@ -1826,26 +2399,8 @@ mod tests {
 
     #[test]
     fn test_build_args_apple_container_deny_mode_skips_caps() {
-        let config = SandboxConfig {
-            enabled: Some(true),
-            container: ContainerConfig {
-                runtime: Some(SandboxRuntime::AppleContainer),
-                ..Default::default()
-            },
-            image: Some("test-image:latest".to_string()),
-            ..Default::default()
-        };
-        let args = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            Path::new("/tmp/project"),
-            Path::new("/tmp/project"),
-            &[],
-            None,
-            true, // network_deny
-        )
-        .unwrap();
+        let config = sandbox_config(SandboxRuntime::AppleContainer, |_| {});
+        let args = test_build_run_args(&config, true);
 
         // Should NOT have --cap-add=NET_ADMIN or --security-opt
         assert!(!args.contains(&"--cap-add=NET_ADMIN".to_string()));
@@ -1857,79 +2412,30 @@ mod tests {
 
     #[test]
     fn test_build_args_apple_container_default_memory() {
-        let config = SandboxConfig {
-            enabled: Some(true),
-            container: ContainerConfig {
-                runtime: Some(SandboxRuntime::AppleContainer),
-                ..Default::default()
-            },
-            image: Some("test-image:latest".to_string()),
-            ..Default::default()
-        };
-        let args = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            Path::new("/tmp/project"),
-            Path::new("/tmp/project"),
-            &[],
-            None,
-            false,
-        )
-        .unwrap();
+        let config = sandbox_config(SandboxRuntime::AppleContainer, |_| {});
+        let args = test_build_run_args(&config, false);
 
-        // Apple Container should get --memory 16G by default
-        let mem_idx = args.iter().position(|a| a == "--memory").unwrap();
-        assert_eq!(args[mem_idx + 1], "16G");
+        assert_flag_eq(&args, "--memory", "16G");
         // No --cpus unless explicitly configured
         assert!(!args.contains(&"--cpus".to_string()));
     }
 
     #[test]
     fn test_build_args_apple_container_custom_resources() {
-        let config = SandboxConfig {
-            enabled: Some(true),
-            container: ContainerConfig {
-                runtime: Some(SandboxRuntime::AppleContainer),
-                memory: Some("8G".to_string()),
-                cpus: Some(8),
-                ..Default::default()
-            },
-            image: Some("test-image:latest".to_string()),
-            ..Default::default()
-        };
-        let args = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            Path::new("/tmp/project"),
-            Path::new("/tmp/project"),
-            &[],
-            None,
-            false,
-        )
-        .unwrap();
+        let config = sandbox_config(SandboxRuntime::AppleContainer, |c| {
+            c.memory = Some("8G".to_string());
+            c.cpus = Some(8);
+        });
+        let args = test_build_run_args(&config, false);
 
-        let mem_idx = args.iter().position(|a| a == "--memory").unwrap();
-        assert_eq!(args[mem_idx + 1], "8G");
-        let cpu_idx = args.iter().position(|a| a == "--cpus").unwrap();
-        assert_eq!(args[cpu_idx + 1], "8");
+        assert_flag_eq(&args, "--memory", "8G");
+        assert_flag_eq(&args, "--cpus", "8");
     }
 
     #[test]
     fn test_build_args_docker_no_default_resource_flags() {
         let config = make_config();
-        let args = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            Path::new("/tmp/project"),
-            Path::new("/tmp/project"),
-            &[],
-            None,
-            false,
-        )
-        .unwrap();
+        let args = test_build_args(Path::new("/tmp/project"), &config);
 
         // Docker should NOT get --memory or --cpus by default
         assert!(!args.contains(&"--memory".to_string()));
@@ -1938,66 +2444,23 @@ mod tests {
 
     #[test]
     fn test_build_args_docker_explicit_memory() {
-        let config = SandboxConfig {
-            enabled: Some(true),
-            container: ContainerConfig {
-                runtime: Some(SandboxRuntime::Docker),
-                memory: Some("4G".to_string()),
-                ..Default::default()
-            },
-            image: Some("test-image:latest".to_string()),
-            ..Default::default()
-        };
-        let args = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            Path::new("/tmp/project"),
-            Path::new("/tmp/project"),
-            &[],
-            None,
-            false,
-        )
-        .unwrap();
+        let config = sandbox_config(SandboxRuntime::Docker, |c| {
+            c.memory = Some("4G".to_string());
+        });
+        let args = test_build_run_args(&config, false);
 
-        // Explicit memory should be passed even for Docker
-        let mem_idx = args.iter().position(|a| a == "--memory").unwrap();
-        assert_eq!(args[mem_idx + 1], "4G");
-    }
-
-    fn find_flag_value<'a>(args: &'a [String], flag: &str) -> Vec<&'a str> {
-        args.windows(2)
-            .filter(|w| w[0] == flag)
-            .map(|w| w[1].as_str())
-            .collect()
+        assert_flag_eq(&args, "--memory", "4G");
     }
 
     #[test]
     fn docker_emits_device_flags() {
-        let config = SandboxConfig {
-            enabled: Some(true),
-            container: ContainerConfig {
-                runtime: Some(SandboxRuntime::Docker),
-                devices: Some(vec![
-                    ContainerDevice::String("/dev/kvm".to_string()),
-                    ContainerDevice::String("/dev/dri:/dev/dri:rwm".to_string()),
-                ]),
-                ..Default::default()
-            },
-            image: Some("test-image:latest".to_string()),
-            ..Default::default()
-        };
-        let args = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            Path::new("/tmp/project"),
-            Path::new("/tmp/project"),
-            &[],
-            None,
-            false,
-        )
-        .unwrap();
+        let config = sandbox_config(SandboxRuntime::Docker, |c| {
+            c.devices = Some(vec![
+                ContainerDevice::String("/dev/kvm".to_string()),
+                ContainerDevice::String("/dev/dri:/dev/dri:rwm".to_string()),
+            ]);
+        });
+        let args = test_build_run_args(&config, false);
 
         let devs = find_flag_value(&args, "--device");
         assert!(devs.contains(&"/dev/kvm"));
@@ -2006,27 +2469,10 @@ mod tests {
 
     #[test]
     fn docker_allow_mode_emits_group_add() {
-        let config = SandboxConfig {
-            enabled: Some(true),
-            container: ContainerConfig {
-                runtime: Some(SandboxRuntime::Docker),
-                group_add: Some(vec!["dialout".to_string(), "video".to_string()]),
-                ..Default::default()
-            },
-            image: Some("test-image:latest".to_string()),
-            ..Default::default()
-        };
-        let args = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            Path::new("/tmp/project"),
-            Path::new("/tmp/project"),
-            &[],
-            None,
-            false,
-        )
-        .unwrap();
+        let config = sandbox_config(SandboxRuntime::Docker, |c| {
+            c.group_add = Some(vec!["dialout".to_string(), "video".to_string()]);
+        });
+        let args = test_build_run_args(&config, false);
 
         let groups = find_flag_value(&args, "--group-add");
         assert!(groups.contains(&"dialout"));
@@ -2036,27 +2482,10 @@ mod tests {
 
     #[test]
     fn docker_deny_mode_uses_wm_extra_gids_not_group_add() {
-        let config = SandboxConfig {
-            enabled: Some(true),
-            container: ContainerConfig {
-                runtime: Some(SandboxRuntime::Docker),
-                group_add: Some(vec!["dialout".to_string(), "20".to_string()]),
-                ..Default::default()
-            },
-            image: Some("test-image:latest".to_string()),
-            ..Default::default()
-        };
-        let args = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            Path::new("/tmp/project"),
-            Path::new("/tmp/project"),
-            &[],
-            None,
-            true,
-        )
-        .unwrap();
+        let config = sandbox_config(SandboxRuntime::Docker, |c| {
+            c.group_add = Some(vec!["dialout".to_string(), "20".to_string()]);
+        });
+        let args = test_build_run_args(&config, true);
 
         assert!(!args.iter().any(|a| a == "--group-add"));
         assert!(args.iter().any(|a| a == "WM_EXTRA_GIDS=dialout,20"));
@@ -2064,106 +2493,48 @@ mod tests {
 
     #[test]
     fn docker_deny_mode_still_emits_device_flags() {
-        let config = SandboxConfig {
-            enabled: Some(true),
-            container: ContainerConfig {
-                runtime: Some(SandboxRuntime::Docker),
-                devices: Some(vec![ContainerDevice::String("/dev/kvm".to_string())]),
-                ..Default::default()
-            },
-            image: Some("test-image:latest".to_string()),
-            ..Default::default()
-        };
-        let args = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            Path::new("/tmp/project"),
-            Path::new("/tmp/project"),
-            &[],
-            None,
-            true,
-        )
-        .unwrap();
+        let config = sandbox_config(SandboxRuntime::Docker, |c| {
+            c.devices = Some(vec![ContainerDevice::String("/dev/kvm".to_string())]);
+        });
+        let args = test_build_run_args(&config, true);
 
         let devs = find_flag_value(&args, "--device");
         assert!(devs.contains(&"/dev/kvm"));
     }
 
     #[test]
+    fn apple_container_git_boundary_capability_is_explicit() {
+        assert!(apple_container_supports_read_only_path(
+            "--read-only-path <path>"
+        ));
+        assert!(!apple_container_supports_read_only_path("--read-only"));
+    }
+
+    #[test]
     fn apple_container_rejects_devices() {
-        let config = SandboxConfig {
-            enabled: Some(true),
-            container: ContainerConfig {
-                runtime: Some(SandboxRuntime::AppleContainer),
-                devices: Some(vec![ContainerDevice::String("/dev/kvm".to_string())]),
-                ..Default::default()
-            },
-            image: Some("test-image:latest".to_string()),
-            ..Default::default()
-        };
-        let result = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            Path::new("/tmp/project"),
-            Path::new("/tmp/project"),
-            &[],
-            None,
-            false,
-        );
+        let config = sandbox_config(SandboxRuntime::AppleContainer, |c| {
+            c.devices = Some(vec![ContainerDevice::String("/dev/kvm".to_string())]);
+        });
+        let result = test_build_run_args_result(&config, false);
         assert!(result.is_err());
     }
 
     #[test]
     fn apple_container_rejects_group_add() {
-        let config = SandboxConfig {
-            enabled: Some(true),
-            container: ContainerConfig {
-                runtime: Some(SandboxRuntime::AppleContainer),
-                group_add: Some(vec!["dialout".to_string()]),
-                ..Default::default()
-            },
-            image: Some("test-image:latest".to_string()),
-            ..Default::default()
-        };
-        let result = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            Path::new("/tmp/project"),
-            Path::new("/tmp/project"),
-            &[],
-            None,
-            false,
-        );
+        let config = sandbox_config(SandboxRuntime::AppleContainer, |c| {
+            c.group_add = Some(vec!["dialout".to_string()]);
+        });
+        let result = test_build_run_args_result(&config, false);
         assert!(result.is_err());
     }
 
     #[test]
     fn podman_allow_mode_supports_devices_and_group_add() {
-        let config = SandboxConfig {
-            enabled: Some(true),
-            container: ContainerConfig {
-                runtime: Some(SandboxRuntime::Podman),
-                devices: Some(vec![ContainerDevice::String("/dev/kvm".to_string())]),
-                group_add: Some(vec!["dialout".to_string()]),
-                ..Default::default()
-            },
-            image: Some("test-image:latest".to_string()),
-            ..Default::default()
-        };
-        let args = build_docker_run_args(
-            "claude",
-            &config,
-            "claude",
-            Path::new("/tmp/project"),
-            Path::new("/tmp/project"),
-            &[],
-            None,
-            false,
-        )
-        .unwrap();
+        let config = sandbox_config(SandboxRuntime::Podman, |c| {
+            c.devices = Some(vec![ContainerDevice::String("/dev/kvm".to_string())]);
+            c.group_add = Some(vec!["dialout".to_string()]);
+        });
+        let args = test_build_run_args(&config, false);
 
         let devs = find_flag_value(&args, "--device");
         assert!(devs.contains(&"/dev/kvm"));
@@ -2173,26 +2544,9 @@ mod tests {
 
     #[test]
     fn test_build_args_pi_agent_apple_container_mounts_config_dir() {
-        use crate::config::{ContainerConfig, SandboxConfig, SandboxRuntime};
-        let config = SandboxConfig {
-            enabled: Some(true),
-            container: ContainerConfig {
-                runtime: Some(SandboxRuntime::AppleContainer),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let args = build_docker_run_args(
-            "pi",
-            &config,
-            "pi",
-            Path::new("/tmp/project"),
-            Path::new("/tmp/project"),
-            &[],
-            None,
-            false,
-        )
-        .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let config = agent_sandbox_config_with_dir(SandboxRuntime::AppleContainer, tmp.path());
+        let args = test_build_run_args_for_agent_with_state("pi", &config, tmp.path());
 
         let args_str = args.join(" ");
         // Pi agent should mount ~/.pi/agent to /tmp/.pi/agent
@@ -2201,7 +2555,7 @@ mod tests {
             "pi agent config mount missing: {}",
             args_str
         );
-        // Should NOT have Claude-specific mounts
+        // Claude-specific mounts stay absent.
         assert!(
             !args_str.contains("/tmp/.claude.json"),
             "no claude mount expected for pi"
@@ -2210,13 +2564,34 @@ mod tests {
     }
 
     #[test]
+    fn test_build_args_omp_agent_mounts_config_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = agent_sandbox_config_with_dir(SandboxRuntime::AppleContainer, tmp.path());
+        let args = test_build_run_args_for_agent("omp", &config);
+
+        let args_str = args.join(" ");
+        assert!(
+            args_str.contains("/tmp/.omp/agent"),
+            "omp agent config mount missing: {}",
+            args_str
+        );
+        assert!(
+            !args_str.contains("/tmp/.claude.json"),
+            "no claude mount expected for omp"
+        );
+        assert!(!args_str.contains("/tmp/.claude,"));
+    }
+
+    #[test]
     fn test_build_args_pi_agent_overlays_bin_after_parent() {
         use crate::config::SandboxConfig;
+        let tmp = tempfile::tempdir().unwrap();
         let config = SandboxConfig {
             enabled: Some(true),
+            agent_config_dir: Some(tmp.path().join("{agent}").to_string_lossy().to_string()),
             ..Default::default()
         };
-        let args = build_docker_run_args(
+        let args = build_docker_run_args_with_state_dir(
             "pi",
             &config,
             "pi",
@@ -2225,6 +2600,7 @@ mod tests {
             &[],
             None,
             false,
+            tmp.path(),
         )
         .unwrap();
 
@@ -2250,7 +2626,7 @@ mod tests {
             "bin overlay source should contain arch key: {}",
             bin_arg
         );
-        // Per-worktree-handle, NOT container_name (which contains the PID).
+        // The per-worktree handle excludes the container name PID suffix.
         assert!(
             !bin_arg.contains(&format!("-{}", std::process::id())),
             "bin overlay path must not contain PID: {}",
@@ -2266,14 +2642,16 @@ mod tests {
     #[test]
     fn test_build_args_non_pi_agent_has_no_bin_overlay() {
         use crate::config::SandboxConfig;
+        let tmp = tempfile::tempdir().unwrap();
         let config = SandboxConfig {
             enabled: Some(true),
+            agent_config_dir: Some(tmp.path().join("{agent}").to_string_lossy().to_string()),
             ..Default::default()
         };
         let args = build_docker_run_args(
-            "claude",
+            "omp",
             &config,
-            "claude",
+            "omp",
             Path::new("/tmp/myproject"),
             Path::new("/tmp/myproject"),
             &[],
@@ -2285,7 +2663,7 @@ mod tests {
         let args_str = args.join(" ");
         assert!(
             !args_str.contains("pi-agent-bin"),
-            "claude agent should not have pi bin overlay"
+            "omp agent should not have pi bin overlay"
         );
     }
 }

@@ -7,6 +7,7 @@ use crate::cmd::Cmd;
 use crate::config::SidebarPosition;
 
 use super::SIDEBAR_ROLE_VALUE;
+use super::app::HostIdentity;
 use super::daemon_ctrl::kill_daemon;
 use super::hooks::remove_hooks;
 use super::layout_tree::{layout_after_sidebar_remove, reflow_after_sidebar_add};
@@ -96,6 +97,33 @@ pub(super) fn create_sidebar_in_window(
     Ok(())
 }
 
+enum SidebarWindowScope<'a> {
+    All,
+    Session(&'a str),
+}
+
+fn sidebar_window_extent_format(position: SidebarPosition) -> &'static str {
+    match position {
+        SidebarPosition::Left => "#{window_id} #{window_width}",
+        SidebarPosition::Top => "#{window_id} #{window_height}",
+    }
+}
+
+fn list_windows_for_sidebars(
+    scope: SidebarWindowScope<'_>,
+    position: SidebarPosition,
+) -> Result<String> {
+    let format = sidebar_window_extent_format(position);
+    match scope {
+        SidebarWindowScope::All => Cmd::new("tmux")
+            .args(&["list-windows", "-a", "-F", format])
+            .run_and_capture_stdout(),
+        SidebarWindowScope::Session(session_id) => Cmd::new("tmux")
+            .args(&["list-windows", "-t", session_id, "-F", format])
+            .run_and_capture_stdout(),
+    }
+}
+
 /// Create sidebars in all existing tmux windows.
 ///
 /// Computes width per-window from `#{window_width}` so each window gets a
@@ -103,28 +131,10 @@ pub(super) fn create_sidebar_in_window(
 /// stale geometry, but `reflow()` corrects them on reattach.
 pub(super) fn create_sidebars_in_all_windows(config: &crate::config::Config) -> Result<()> {
     let position = super::read_sidebar_position(config);
-    let format = match position {
-        SidebarPosition::Left => "#{window_id} #{window_width}",
-        SidebarPosition::Top => "#{window_id} #{window_height}",
-    };
-    let output = Cmd::new("tmux")
-        .args(&["list-windows", "-a", "-F", format])
-        .run_and_capture_stdout()?;
+    let output = list_windows_for_sidebars(SidebarWindowScope::All, position)?;
 
     debug!(position = ?position, "create_sidebars_in_all_windows: creating sidebars");
-
-    for line in output.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let (window_id, extent_str) = line.split_once(' ').unwrap_or((line, "0"));
-        let window_extent: u16 = extent_str.parse().unwrap_or(0);
-        let size = super::effective_size_for(config, position, window_extent);
-        let _ = create_sidebar_in_window(window_id, position, size);
-    }
-
-    Ok(())
+    create_sidebars_from_window_output(&output, config, position)
 }
 
 /// Create sidebars in all windows of a specific session (by session_id).
@@ -133,16 +143,17 @@ pub(super) fn create_sidebars_in_session(
     config: &crate::config::Config,
 ) -> Result<()> {
     let position = super::read_sidebar_position(config);
-    let format = match position {
-        SidebarPosition::Left => "#{window_id} #{window_width}",
-        SidebarPosition::Top => "#{window_id} #{window_height}",
-    };
-    let output = Cmd::new("tmux")
-        .args(&["list-windows", "-t", session_id, "-F", format])
-        .run_and_capture_stdout()?;
+    let output = list_windows_for_sidebars(SidebarWindowScope::Session(session_id), position)?;
 
     debug!(session_id, position = ?position, "create_sidebars_in_session: creating sidebars");
+    create_sidebars_from_window_output(&output, config, position)
+}
 
+fn create_sidebars_from_window_output(
+    output: &str,
+    config: &crate::config::Config,
+    position: SidebarPosition,
+) -> Result<()> {
     for line in output.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -154,6 +165,29 @@ pub(super) fn create_sidebars_in_session(
         let _ = create_sidebar_in_window(window_id, position, size);
     }
     Ok(())
+}
+
+fn compute_sidebar_layouts(
+    sidebars: &[(String, String)],
+    position: SidebarPosition,
+) -> Vec<Option<String>> {
+    sidebars
+        .iter()
+        .map(|(window_id, pane_id)| layout_after_sidebar_remove(window_id, pane_id, position))
+        .collect()
+}
+
+fn kill_panes_and_apply_layouts(sidebars: &[(String, String)], layouts: &[Option<String>]) {
+    for (_, pane_id) in sidebars {
+        let _ = Cmd::new("tmux").args(&["kill-pane", "-t", pane_id]).run();
+    }
+    for (i, (window_id, _)) in sidebars.iter().enumerate() {
+        if let Some(layout) = &layouts[i] {
+            let _ = Cmd::new("tmux")
+                .args(&["select-layout", "-t", window_id, layout])
+                .run();
+        }
+    }
 }
 
 /// Kill sidebar panes only in a specific session (by session_id).
@@ -184,22 +218,8 @@ pub(super) fn kill_sidebars_in_session(session_id: &str) {
         })
         .collect();
 
-    let layouts: Vec<_> = session_sidebars
-        .iter()
-        .map(|(window_id, pane_id)| layout_after_sidebar_remove(window_id, pane_id, position))
-        .collect();
-
-    for (_, pane_id) in &session_sidebars {
-        let _ = Cmd::new("tmux").args(&["kill-pane", "-t", pane_id]).run();
-    }
-
-    for (i, (window_id, _)) in session_sidebars.iter().enumerate() {
-        if let Some(layout) = &layouts[i] {
-            let _ = Cmd::new("tmux")
-                .args(&["select-layout", "-t", window_id, layout])
-                .run();
-        }
-    }
+    let layouts = compute_sidebar_layouts(&session_sidebars, position);
+    kill_panes_and_apply_layouts(&session_sidebars, &layouts);
 }
 
 /// Find all sidebar panes across all windows. Returns (window_id, pane_id) pairs.
@@ -235,23 +255,12 @@ pub(super) fn kill_all_sidebars_and_restore_layouts() {
     let position = super::read_sidebar_position(&config);
     let sidebars = list_sidebar_panes();
 
-    // Compute target layouts from the live tree before destroying any panes
-    let layouts: Vec<_> = sidebars
-        .iter()
-        .map(|(window_id, pane_id)| layout_after_sidebar_remove(window_id, pane_id, position))
-        .collect();
+    let layouts = compute_sidebar_layouts(&sidebars, position);
+    kill_panes_and_apply_layouts(&sidebars, &layouts);
+}
 
-    for (_, pane_id) in &sidebars {
-        let _ = Cmd::new("tmux").args(&["kill-pane", "-t", pane_id]).run();
-    }
-
-    for (i, (window_id, _)) in sidebars.iter().enumerate() {
-        if let Some(layout) = &layouts[i] {
-            let _ = Cmd::new("tmux")
-                .args(&["select-layout", "-t", window_id, layout])
-                .run();
-        }
-    }
+fn is_own_sidebar(pane_id: &str, own_pane_id: &str) -> bool {
+    pane_id == own_pane_id
 }
 
 /// Shut down sidebars (called when any sidebar quits).
@@ -261,35 +270,18 @@ pub(super) fn kill_all_sidebars_and_restore_layouts() {
 /// In session-scoped mode, only kills sidebars in our session and removes
 /// our session from the scope set. Full cleanup (daemon, hooks) only happens
 /// when no scoped sessions remain.
-pub(super) fn shutdown_all_sidebars() {
+pub(super) fn shutdown_all_sidebars(identity: &HostIdentity) {
     let config = crate::config::Config::load(None).unwrap_or_default();
     let position = super::read_sidebar_position(&config);
-    let our_pane = Cmd::new("tmux")
-        .args(&["display-message", "-p", "#{pane_id}"])
-        .run_and_capture_stdout()
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    let our_window = Cmd::new("tmux")
-        .args(&["display-message", "-p", "#{window_id}"])
-        .run_and_capture_stdout()
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+    let our_pane = identity.pane_id.as_str();
+    let our_window = identity.window_id.as_str();
+    let our_session_id = identity.session_id.as_str();
 
     let scope = super::current_scope();
 
-    // Determine our session_id for session-scoped filtering
-    let our_session_id = Cmd::new("tmux")
-        .args(&["display-message", "-p", "#{session_id}"])
-        .run_and_capture_stdout()
-        .ok()
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-
     let sidebars = match &scope {
-        super::SidebarScope::Sessions(ids) if !our_session_id.is_empty() => {
-            // Session-scoped: only collect sidebars in our session
+        super::SidebarScope::Sessions(ids) => {
+            let our_sid = our_session_id;
             let output = Cmd::new("tmux")
                 .args(&[
                     "list-panes",
@@ -299,7 +291,6 @@ pub(super) fn shutdown_all_sidebars() {
                 ])
                 .run_and_capture_stdout()
                 .unwrap_or_default();
-            let our_sid = &our_session_id;
             let sidebars: Vec<_> = output
                 .lines()
                 .filter_map(|line| {
@@ -327,32 +318,26 @@ pub(super) fn shutdown_all_sidebars() {
         _ => list_sidebar_panes(),
     };
 
-    // Compute target layouts from the live tree before destroying any panes
-    let computed_layouts: Vec<_> = sidebars
+    let layouts = compute_sidebar_layouts(&sidebars, position);
+
+    let other_sidebars: Vec<(String, String)> = sidebars
         .iter()
-        .map(|(window_id, pane_id)| layout_after_sidebar_remove(window_id, pane_id, position))
+        .filter(|(_, pane_id)| !is_own_sidebar(pane_id, our_pane))
+        .cloned()
         .collect();
+    let other_layouts: Vec<Option<String>> = sidebars
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, pane_id))| !is_own_sidebar(pane_id, our_pane))
+        .map(|(i, _)| layouts[i].clone())
+        .collect();
+    let our_layout = sidebars
+        .iter()
+        .enumerate()
+        .find(|(_, (_, pane_id))| is_own_sidebar(pane_id, our_pane))
+        .and_then(|(i, _)| layouts[i].clone());
 
-    let mut other_window_layouts = Vec::new();
-    let mut our_layout = None;
-
-    for (i, (window_id, pane_id)) in sidebars.iter().enumerate() {
-        if pane_id != &our_pane {
-            other_window_layouts.push((window_id.clone(), computed_layouts[i].clone()));
-            let _ = Cmd::new("tmux").args(&["kill-pane", "-t", pane_id]).run();
-        } else {
-            our_layout = computed_layouts[i].clone();
-        }
-    }
-
-    // Apply layouts for other windows
-    for (window_id, layout) in &other_window_layouts {
-        if let Some(layout) = layout {
-            let _ = Cmd::new("tmux")
-                .args(&["select-layout", "-t", window_id, layout])
-                .run();
-        }
-    }
+    kill_panes_and_apply_layouts(&other_sidebars, &other_layouts);
 
     // Full cleanup only if no scoped sessions remain (or global mode)
     let remaining_scope = super::current_scope();
@@ -365,14 +350,19 @@ pub(super) fn shutdown_all_sidebars() {
     }
 
     // Defer our own window's layout reflow until after our pane closes
-    if !our_window.is_empty()
-        && let Some(layout) = our_layout
-    {
-        let cmd = format!(
-            "sleep 0.1; tmux select-layout -t {win} '{layout}' 2>/dev/null",
-            win = our_window,
-            layout = layout,
-        );
+    if let Some(layout) = our_layout {
+        let cmd = format!("sleep 0.1; tmux select-layout -t {our_window} '{layout}' 2>/dev/null");
         let _ = Cmd::new("tmux").args(&["run-shell", "-b", &cmd]).run();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn own_sidebar_matches_captured_pane_id() {
+        assert!(is_own_sidebar("%12", "%12"));
+        assert!(!is_own_sidebar("%13", "%12"));
     }
 }

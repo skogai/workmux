@@ -92,9 +92,12 @@ pub struct CleanupResult {
     pub tmux_window_killed: bool,
     pub worktree_removed: bool,
     pub local_branch_deleted: bool,
+    /// True when the source target is focused by the active client.
+    pub source_target_is_active: bool,
     /// The actual window name to close later (when running inside a duplicate window)
     pub window_to_close_later: Option<String>,
     pub window_target_to_close_later: Option<WindowTarget>,
+    pub target_id_to_close_later: Option<String>,
     /// Trash directory path to delete after window close (deferred to avoid race condition)
     pub trash_path_to_delete: Option<PathBuf>,
     /// Full cleanup deferred until after window close (rename + prune + branch delete).
@@ -125,6 +128,10 @@ pub struct SetupOptions {
     pub target_session_name: Option<String>,
     /// Raw tmux parent session for window mode.
     pub window_session_name: Option<String>,
+    /// Stable ownership token attached to windows created for this worktree.
+    pub window_token: Option<String>,
+    /// Whether the created window is the primary worktree window.
+    pub primary_window: bool,
     /// How to resume a conversation (continue last, fork specific session, or none).
     pub resume_mode: ResumeMode,
 }
@@ -146,6 +153,8 @@ impl SetupOptions {
             target_window_name: None,
             target_session_name: None,
             window_session_name: None,
+            window_token: None,
+            primary_window: true,
             resume_mode: ResumeMode::default(),
         }
     }
@@ -165,6 +174,8 @@ impl SetupOptions {
             target_window_name: None,
             target_session_name: None,
             window_session_name: None,
+            window_token: None,
+            primary_window: true,
             resume_mode: ResumeMode::default(),
         }
     }
@@ -190,6 +201,8 @@ impl SetupOptions {
             target_window_name: None,
             target_session_name: None,
             window_session_name: None,
+            window_token: None,
+            primary_window: true,
             resume_mode: ResumeMode::default(),
         }
     }

@@ -1,6 +1,6 @@
 use crate::config::MuxMode;
 use crate::multiplexer::handle::mode_label;
-use crate::multiplexer::{create_backend, detect_backend};
+use crate::multiplexer::{MuxHandle, create_backend, detect_backend};
 use crate::prompt::{Prompt, PromptDocument, foreach_from_frontmatter};
 use crate::spinner;
 use crate::template::{
@@ -8,7 +8,7 @@ use crate::template::{
     render_prompt_body, validate_template_variables,
 };
 use crate::workflow::SetupOptions;
-use crate::workflow::pr::detect_remote_branch;
+use crate::workflow::pr::{PrReference, detect_remote_branch, detect_remote_branch_dry_run};
 use crate::workflow::prompt_loader::{PromptLoadArgs, load_prompt, parse_prompt_with_frontmatter};
 use crate::{config, git, workflow};
 use anyhow::{Context, Result, anyhow, bail};
@@ -50,8 +50,11 @@ fn generate_branch_name_with_spinner(
         .and_then(|c| c.command.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let profile_command =
-        crate::multiplexer::agent::resolve_profile(config.agent.as_deref()).auto_name_command();
+    let profile_command = crate::multiplexer::agent::resolve_profile_with_type(
+        config.agent.as_deref(),
+        config.agent_type.as_deref(),
+    )
+    .auto_name_command();
     let effective_command = config_command.or(profile_command);
 
     tracing::info!(
@@ -180,7 +183,7 @@ fn resolve_layout(config: &mut config::Config, layout_name: &str) -> Result<()> 
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     branch_name: Option<&str>,
-    pr: Option<u32>,
+    pr: Option<PrReference>,
     auto_name: bool,
     base: Option<&str>,
     name: Option<String>,
@@ -193,11 +196,15 @@ pub fn run(
     layout: Option<String>,
     fork: Option<String>,
     wait: bool,
+    dry_run: bool,
     mode_override: Option<MuxMode>,
     config_override: Option<&std::path::Path>,
 ) -> Result<()> {
     // Inside a sandbox guest, route through RPC to the host supervisor
     if crate::sandbox::guest::is_sandbox_guest() {
+        if dry_run {
+            bail!("--dry-run is not supported from inside a sandbox");
+        }
         if layout.is_some() {
             bail!("--layout is not supported from inside a sandbox");
         }
@@ -228,8 +235,11 @@ pub fn run(
         );
     }
 
-    // Ensure preconditions are met (git repo and multiplexer session)
-    check_preconditions()?;
+    // Creation requires both git and a running multiplexer. A dry run only reads
+    // repository and configuration state.
+    if !dry_run {
+        check_preconditions()?;
+    }
 
     // Extract sandbox override before consuming setup flags
     let sandbox_override = setup.sandbox;
@@ -356,9 +366,14 @@ pub fn run(
                 let generated = generate_branch_name_with_spinner(Some(&prompt_text), &config)?;
                 (generated, Some(prompt), None, false)
             }
-        } else if let Some(pr_number) = pr {
+        } else if let Some(pr_reference) = pr {
             // Handle PR checkout if --pr flag is provided
-            let result = workflow::pr::resolve_pr_ref(pr_number, branch_name)?;
+            let pr_number = pr_reference.number();
+            let result = if dry_run {
+                workflow::pr::resolve_pr_ref_dry_run(pr_number, branch_name)?
+            } else {
+                workflow::pr::resolve_pr_ref(pr_number, branch_name)?
+            };
             (result.local_branch, None, Some(result.remote_branch), false)
         } else {
             // Normal flow: use provided branch name
@@ -379,7 +394,6 @@ pub fn run(
     } else {
         base
     };
-    let config_base = initial_config.base_branch.as_deref();
 
     // Validate --with-changes compatibility
     if rescue.with_changes && multi.agent.len() > 1 {
@@ -411,7 +425,7 @@ pub fn run(
         .transpose()?;
     let parent_session = parent_session
         .as_deref()
-        .map(crate::naming::derive_target_name)
+        .map(crate::naming::validate_parent_session)
         .transpose()?;
     if mode == MuxMode::Session && parent_session.is_some() {
         return Err(anyhow!("--parent-session requires window mode"));
@@ -424,13 +438,16 @@ pub fn run(
     }
 
     // Handle rescue flow early if requested
-    if rescue.with_changes {
+    if rescue.with_changes && !dry_run {
         let (mut rescue_config, rescue_location) = config::Config::load_with_location(
             multi.agent.first().map(|s| s.as_str()),
             config_override,
         )?;
         if sandbox_override {
             rescue_config.sandbox.enabled = Some(true);
+        }
+        if rescue_config.sandbox.is_enabled() {
+            crate::sandbox::notice::show_once();
         }
         if let Some(layout_name) = &layout {
             resolve_layout(&mut rescue_config, layout_name)?;
@@ -502,19 +519,23 @@ pub fn run(
     // Create template environment
     let env = create_template_env();
 
-    // Detect remote branch and extract base name
-    // If we have a PR remote branch, use that; otherwise detect from branch_name
+    // Detect explicit remote branches and extract their base names. Generated names
+    // always identify local branches, even when their first component names a remote.
     // Only pass CLI --base to detect_remote_branch; config base_branch should not
     // interfere with remote/fork branch detection.
     let (remote_branch, template_base_name) = if let Some(ref pr_remote) = remote_branch_for_pr {
         (Some(pr_remote.clone()), branch_name.to_string())
+    } else if auto_name {
+        (None, branch_name.to_string())
+    } else if dry_run {
+        detect_remote_branch_dry_run(branch_name, cli_base)?
     } else {
         detect_remote_branch(branch_name, cli_base)?
     };
     let resolved_base = if remote_branch.is_some() {
         None
     } else {
-        cli_base.or(config_base)
+        cli_base
     };
 
     // Determine effective foreach matrix
@@ -557,13 +578,14 @@ pub fn run(
         specs: &specs,
         resolved_base,
         remote_branch: remote_branch.as_deref(),
-        pr_number: pr,
+        pr_number: pr.map(PrReference::number),
         prompt_doc: prompt_doc.as_ref(),
         options,
         mode_override,
         env: &env,
         explicit_name: name.as_deref(),
         wait,
+        dry_run,
         deferred_auto_name,
         max_concurrent: multi.max_concurrent,
         sandbox_override,
@@ -704,6 +726,7 @@ struct CreationPlan<'a> {
     env: &'a TemplateEnv,
     explicit_name: Option<&'a str>,
     wait: bool,
+    dry_run: bool,
     deferred_auto_name: bool,
     max_concurrent: Option<u32>,
     sandbox_override: bool,
@@ -722,7 +745,11 @@ impl<'a> CreationPlan<'a> {
 
     fn create_worktrees(&mut self) -> Result<()> {
         if self.specs.len() > 1 {
-            println!("Preparing to create {} worktrees...", self.specs.len());
+            if self.dry_run {
+                println!("Dry run for {} worktrees:", self.specs.len());
+            } else {
+                println!("Preparing to create {} worktrees...", self.specs.len());
+            }
         }
 
         // Create backend once for all specs
@@ -762,6 +789,9 @@ impl<'a> CreationPlan<'a> {
             if self.sandbox_override {
                 config.sandbox.enabled = Some(true);
             }
+            if config.sandbox.is_enabled() && !self.dry_run {
+                crate::sandbox::notice::show_once();
+            }
 
             // Resolve layout: replace top-level panes with layout's panes
             if let Some(layout_name) = self.layout {
@@ -792,10 +822,16 @@ impl<'a> CreationPlan<'a> {
             };
 
             if self.specs.len() > 1 {
+                let action = if self.dry_run {
+                    "Worktree"
+                } else {
+                    "Creating worktree"
+                };
                 println!(
-                    "\n--- [{}/{}] Creating worktree: {} ---",
+                    "\n--- [{}/{}] {}: {} ---",
                     i + 1,
                     self.specs.len(),
+                    action,
                     final_branch_name
                 );
             }
@@ -806,8 +842,6 @@ impl<'a> CreationPlan<'a> {
                 crate::naming::derive_handle(&final_branch_name, self.explicit_name, &config)?;
 
             let prompt_for_spec = rendered_prompt.map(Prompt::Inline);
-
-            super::announce_hooks(&config, Some(&self.options), super::HookPhase::PostCreate);
 
             // For multi-worktree, re-resolve fork source for earlier specs;
             // last spec takes ownership to avoid unnecessary re-resolution.
@@ -831,13 +865,38 @@ impl<'a> CreationPlan<'a> {
 
             // Create a WorkflowContext for this spec's config (reuse shared mux)
             let context = workflow::WorkflowContext::new(config, mux.clone(), config_location)?;
+            let configured_base = if self.resolved_base.is_none() && self.remote_branch.is_none() {
+                workflow::resolve_configured_base_branch(&context.config, &context.execution_dir)?
+            } else {
+                None
+            };
+            let resolved_base = self.resolved_base.or(configured_base.as_deref());
+
+            if self.dry_run {
+                print_dry_run(
+                    &context,
+                    &final_branch_name,
+                    &handle,
+                    resolved_base,
+                    self.remote_branch,
+                    &self.options,
+                    self.explicit_name.is_some(),
+                )?;
+                continue;
+            }
+
+            super::announce_hooks(
+                &context.config,
+                Some(&self.options),
+                super::HookPhase::PostCreate,
+            );
 
             let result = workflow::create(
                 &context,
                 workflow::CreateArgs {
                     branch_name: &final_branch_name,
                     handle: &handle,
-                    base_branch: self.resolved_base,
+                    base_branch: resolved_base,
                     remote_branch: self.remote_branch,
                     pr_number: self.pr_number,
                     prompt: prompt_for_spec.as_ref(),
@@ -897,6 +956,128 @@ impl<'a> CreationPlan<'a> {
     }
 }
 
+fn print_dry_run(
+    context: &workflow::WorkflowContext,
+    branch_name: &str,
+    handle: &str,
+    base_branch: Option<&str>,
+    remote_branch: Option<&str>,
+    options: &SetupOptions,
+    is_explicit_name: bool,
+) -> Result<()> {
+    if context.config.panes.is_some() && context.config.windows.is_some() {
+        bail!("Cannot specify both 'panes' and 'windows' in configuration.");
+    }
+    if let Some(windows) = &context.config.windows {
+        if options.mode != MuxMode::Session {
+            bail!(
+                "'windows' configuration requires 'mode: session'. Either add 'mode: session' to your config or use --session flag."
+            );
+        }
+        crate::config::validate_windows_config(windows)?;
+    }
+    if let Some(panes) = &context.config.panes {
+        crate::config::validate_panes_config(panes)?;
+    }
+
+    let branch_exists = git::branch_exists_in(branch_name, Some(&context.execution_dir))?;
+    let base = if let Some(remote) = remote_branch {
+        remote.to_string()
+    } else if branch_exists {
+        "existing branch".to_string()
+    } else if let Some(base) = base_branch.filter(|base| !base.trim().is_empty()) {
+        base.to_string()
+    } else {
+        git::get_current_branch_in(&context.execution_dir)
+            .context("Failed to determine the current branch to use as the base")?
+    };
+
+    let base_dir = if let Some(ref worktree_dir) = context.config.worktree_dir {
+        crate::util::expand_worktree_dir(worktree_dir, &context.main_worktree_root)?
+    } else {
+        let project_name = context
+            .main_worktree_root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| anyhow!("Could not determine project name"))?;
+        context
+            .main_worktree_root
+            .parent()
+            .ok_or_else(|| anyhow!("Could not determine parent directory"))?
+            .join(format!("{}__worktrees", project_name))
+    };
+    let worktree_path = base_dir.join(handle);
+    let target_name = options.primary_mux_target_name(handle);
+    let target = MuxHandle::new(
+        context.mux.as_ref(),
+        options.mode,
+        &context.prefix,
+        target_name,
+    );
+
+    println!("Worktree: {}", worktree_path.display());
+    println!("Branch:   {}", branch_name);
+    println!("Base:     {}", base.trim());
+    println!(
+        "Target:   {} ({})",
+        target.full_name(),
+        mode_label(options.mode)
+    );
+    if is_explicit_name {
+        println!("Handle:   {}", handle);
+    }
+
+    println!("\nFiles to copy or symlink:");
+    if !options.run_file_ops {
+        println!("  (disabled)");
+    } else {
+        let operations = workflow::file_ops::resolve_file_operations(
+            &context.config_source_dir,
+            &worktree_path,
+            &context.config.files,
+        )?;
+        if operations.is_empty() {
+            println!("  (none)");
+        }
+        for operation in operations {
+            let source = operation
+                .source
+                .strip_prefix(&context.config_source_dir)
+                .unwrap_or(&operation.source);
+            let destination = operation
+                .destination
+                .strip_prefix(&worktree_path)
+                .unwrap_or(&operation.destination);
+            let kind = match operation.kind {
+                workflow::file_ops::FileOperationKind::Copy => "copy",
+                workflow::file_ops::FileOperationKind::Symlink => "symlink",
+            };
+            println!(
+                "  {} -> {} ({})",
+                source.display(),
+                destination.display(),
+                kind
+            );
+        }
+    }
+
+    println!("\nPost-create hooks:");
+    if !options.run_hooks {
+        println!("  (disabled)");
+    } else if let Some(hooks) = &context.config.post_create {
+        if hooks.is_empty() {
+            println!("  (none)");
+        }
+        for hook in hooks {
+            println!("  {}", hook);
+        }
+    } else {
+        println!("  (none)");
+    }
+
+    Ok(())
+}
+
 /// Route `workmux add` through SpawnAgent RPC when running inside a sandbox.
 ///
 /// Only a subset of `add` flags are supported over RPC. Unsupported flags
@@ -910,7 +1091,7 @@ fn run_add_via_rpc(
     rescue: &RescueArgs,
     multi: &MultiArgs,
     base: Option<&str>,
-    pr: Option<u32>,
+    pr: Option<PrReference>,
     name: Option<&str>,
     wait: bool,
     mode_override: Option<MuxMode>,

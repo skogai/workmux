@@ -113,6 +113,15 @@ fn extra_xdg_deny_dirs(home: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+fn configure_host_exec_child(cmd: &mut Command, worktree: &Path, envs: &HashMap<String, String>) {
+    cmd.current_dir(worktree);
+    cmd.env_clear();
+    cmd.envs(envs);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+}
+
 /// Spawn a command inside an OS-native sandbox.
 ///
 /// On macOS, uses `sandbox-exec`. On Linux, uses `bwrap` resolved from
@@ -157,12 +166,7 @@ fn spawn_unsandboxed(
 ) -> Result<Child> {
     let mut cmd = Command::new(program);
     cmd.args(args);
-    cmd.current_dir(worktree);
-    cmd.env_clear();
-    cmd.envs(envs);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    configure_host_exec_child(&mut cmd, worktree, envs);
     cmd.spawn().context("Failed to spawn command")
 }
 
@@ -192,12 +196,7 @@ fn spawn_macos(
     cmd.arg("-D").arg(format!("WORKTREE={}", worktree_str));
     cmd.arg(program);
     cmd.args(args);
-    cmd.current_dir(worktree);
-    cmd.env_clear();
-    cmd.envs(envs);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    configure_host_exec_child(&mut cmd, worktree, envs);
 
     debug!(program, "spawning under sandbox-exec");
     cmd.spawn().context("Failed to spawn sandbox-exec")
@@ -364,27 +363,27 @@ fn spawn_bwrap(
     // Hide secret directories behind tmpfs
     for dir in DENY_READ_DIRS {
         let path = home_path.join(dir);
-        if path.exists() {
-            if let Some(s) = path.to_str() {
-                cmd.args(["--tmpfs", s]);
-            }
+        if path.exists()
+            && let Some(s) = path.to_str()
+        {
+            cmd.args(["--tmpfs", s]);
         }
     }
     for path in &extra_deny {
-        if path.exists() {
-            if let Some(s) = path.to_str() {
-                cmd.args(["--tmpfs", s]);
-            }
+        if path.exists()
+            && let Some(s) = path.to_str()
+        {
+            cmd.args(["--tmpfs", s]);
         }
     }
 
     // Hide secret files by binding /dev/null over them
     for file in DENY_READ_FILES {
         let path = home_path.join(file);
-        if path.is_file() {
-            if let Some(s) = path.to_str() {
-                cmd.args(["--ro-bind", "/dev/null", s]);
-            }
+        if path.is_file()
+            && let Some(s) = path.to_str()
+        {
+            cmd.args(["--ro-bind", "/dev/null", s]);
         }
     }
 
@@ -392,22 +391,22 @@ fn spawn_bwrap(
     // (the root is read-only, so the process can't create them itself)
     for dir in ALLOW_WRITE_DIRS {
         let path = home_path.join(dir);
-        if !path.exists() {
-            if let Err(e) = std::fs::create_dir_all(&path) {
-                debug!(?path, error = %e, "failed to create cache dir for bwrap binding");
-                continue;
-            }
+        if !path.exists()
+            && let Err(e) = std::fs::create_dir_all(&path)
+        {
+            debug!(?path, error = %e, "failed to create cache dir for bwrap binding");
+            continue;
         }
         if let Some(s) = path.to_str() {
             cmd.args(["--bind", s, s]);
         }
     }
     for path in &extra_write {
-        if !path.exists() {
-            if let Err(e) = std::fs::create_dir_all(path) {
-                debug!(?path, error = %e, "failed to create XDG dir for bwrap binding");
-                continue;
-            }
+        if !path.exists()
+            && let Err(e) = std::fs::create_dir_all(path)
+        {
+            debug!(?path, error = %e, "failed to create XDG dir for bwrap binding");
+            continue;
         }
         if let Some(s) = path.to_str() {
             cmd.args(["--bind", s, s]);
@@ -421,13 +420,7 @@ fn spawn_bwrap(
     cmd.arg("--");
     cmd.arg(program);
     cmd.args(args);
-
-    cmd.current_dir(worktree);
-    cmd.env_clear();
-    cmd.envs(envs);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    configure_host_exec_child(&mut cmd, worktree, envs);
 
     debug!(program, "spawning under bwrap");
     cmd.spawn().context("Failed to spawn bwrap")

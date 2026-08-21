@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use regex::Regex;
 use std::path::Path;
 use std::time::SystemTime;
@@ -88,12 +88,90 @@ fn remove_dir_contents(path: &Path) {
 
 /// Find all windows matching the base handle pattern (including duplicates).
 /// Matches: {prefix}{handle} and {prefix}{handle}-{N}
-fn find_matching_windows(
+/// Run pre-remove hooks with environment variables set.
+fn run_pre_remove_hooks(
+    context: &WorkflowContext,
+    handle: &str,
+    worktree_path: &Path,
+    branch_name: &str,
+    show_hook_output: bool,
+) -> Result<()> {
+    if let Some(pre_remove_hooks) = &context.config.pre_remove {
+        info!(
+            branch = branch_name,
+            count = pre_remove_hooks.len(),
+            "cleanup:running pre-remove hooks"
+        );
+        let abs_worktree_path = worktree_path
+            .canonicalize()
+            .unwrap_or_else(|_| worktree_path.to_path_buf());
+        let abs_project_root = context
+            .main_worktree_root
+            .canonicalize()
+            .unwrap_or_else(|_| context.main_worktree_root.clone());
+        let worktree_path_str = abs_worktree_path.to_string_lossy();
+        let project_root_str = abs_project_root.to_string_lossy();
+        let hook_env = [
+            ("WORKMUX_HANDLE", handle),
+            ("WM_HANDLE", handle),
+            ("WM_WORKTREE_PATH", worktree_path_str.as_ref()),
+            ("WM_PROJECT_ROOT", project_root_str.as_ref()),
+        ];
+        for command in pre_remove_hooks {
+            // Run the hook with the worktree path as the working directory.
+            // This allows for relative paths like `node_modules` in the command.
+            cmd::shell_command_with_env_output(command, worktree_path, &hook_env, show_hook_output)
+                .with_context(|| format!("Failed to run pre-remove command: '{}'", command))?;
+        }
+    }
+    Ok(())
+}
+
+/// Remove prompt files from temp dir matching the branch name.
+/// Handles both legacy fixed names and timestamped names:
+/// workmux-prompt-{name}.md and workmux-prompt-{name}-{timestamp}.md
+fn cleanup_prompt_files(branch_name: &str) {
+    let temp_dir = std::env::temp_dir();
+    let prefix = format!("workmux-prompt-{}", branch_name);
+    if let Ok(entries) = std::fs::read_dir(&temp_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(filename) = path.file_name().and_then(|n| n.to_str())
+                && filename.starts_with(&prefix)
+                && filename.ends_with(".md")
+            {
+                if let Err(e) = std::fs::remove_file(&path) {
+                    warn!(path = %path.display(), error = %e, "cleanup:failed to remove prompt file");
+                } else {
+                    debug!(path = %path.display(), "cleanup:prompt file removed");
+                }
+            }
+        }
+    }
+}
+
+fn find_matching_window_targets(
     mux: &dyn Multiplexer,
     prefix: &str,
     target_name: &str,
     parent_session: Option<&str>,
-) -> Result<Vec<String>> {
+    window_token: Option<&str>,
+    worktree_path: &Path,
+) -> Result<Vec<WindowTarget>> {
+    if let Some(token) = window_token {
+        let expected_full_name = prefixed(prefix, target_name);
+        return Ok(mux
+            .resolve_owned_window_targets(
+                token,
+                &expected_full_name,
+                parent_session,
+                worktree_path,
+            )?
+            .into_iter()
+            .map(|owned| owned.target)
+            .collect());
+    }
+
     let all_windows = match parent_session {
         Some(session) => mux.get_window_names_in_session(session)?,
         None => mux.get_all_window_names()?,
@@ -103,9 +181,11 @@ fn find_matching_windows(
     let pattern = format!(r"^{}(-\d+)?$", escaped_base);
     let re = Regex::new(&pattern).expect("Invalid regex pattern");
 
-    let matching: Vec<String> = all_windows.into_iter().filter(|w| re.is_match(w)).collect();
-
-    Ok(matching)
+    Ok(all_windows
+        .into_iter()
+        .filter(|window| re.is_match(window))
+        .map(|window| WindowTarget::new(window, parent_session.map(str::to_string)))
+        .collect())
 }
 
 /// Check if the current window/session matches the base handle pattern (including duplicates).
@@ -115,9 +195,14 @@ fn is_inside_matching_target(
     target_name: &str,
     mode: MuxMode,
     parent_session: Option<&str>,
-) -> Result<Option<String>> {
-    let current_name = if mode == MuxMode::Session {
-        mux.current_session()
+    window_token: Option<&str>,
+    worktree_path: &Path,
+) -> Result<Option<(String, Option<String>)>> {
+    let (current_name, current_id) = if mode == MuxMode::Session {
+        (
+            mux.current_session(),
+            mux.current_session_id().unwrap_or(None),
+        )
     } else {
         if let Some(parent) = parent_session {
             match mux.current_session() {
@@ -125,8 +210,26 @@ fn is_inside_matching_target(
                 _ => return Ok(None),
             }
         }
-        mux.current_window_name()?
+        (
+            mux.current_window_name()?,
+            mux.current_window_id().unwrap_or(None),
+        )
     };
+
+    if mode == MuxMode::Window
+        && let (Some(token), Some(current_id)) = (window_token, current_id.as_deref())
+        && let Some(owned) = mux
+            .resolve_owned_window_targets(
+                token,
+                &prefixed(prefix, target_name),
+                parent_session,
+                worktree_path,
+            )?
+            .into_iter()
+            .find(|owned| owned.target.window_id.as_deref() == Some(current_id))
+    {
+        return Ok(Some((owned.target.full_name, Some(current_id.to_string()))));
+    }
 
     let current_name = match current_name {
         Some(name) => name,
@@ -139,10 +242,18 @@ fn is_inside_matching_target(
     let re = Regex::new(&pattern).expect("Invalid regex pattern");
 
     if re.is_match(&current_name) {
-        Ok(Some(current_name))
+        Ok(Some((current_name, current_id)))
     } else {
         Ok(None)
     }
+}
+
+/// Controls cleanup behavior for worktree resources.
+pub struct CleanupOptions {
+    pub force: bool,
+    pub keep_branch: bool,
+    pub no_hooks: bool,
+    pub show_hook_output: bool,
 }
 
 /// Centralized function to clean up tmux and git resources.
@@ -153,10 +264,22 @@ pub fn cleanup(
     branch_name: &str,
     handle: &str,
     worktree_path: &Path,
-    force: bool,
-    keep_branch: bool,
-    no_hooks: bool,
+    options: CleanupOptions,
 ) -> Result<CleanupResult> {
+    let CleanupOptions {
+        force,
+        keep_branch,
+        no_hooks,
+        show_hook_output,
+    } = options;
+
+    if context.is_main_worktree(worktree_path) {
+        return Err(anyhow!(
+            "Refusing to clean up the main worktree at '{}'",
+            context.main_worktree_root.display()
+        ));
+    }
+
     // Determine if this worktree was created as a session or window
     let mode = get_worktree_mode(handle);
     let target_name = if mode == MuxMode::Session {
@@ -169,6 +292,11 @@ pub fn cleanup(
         None
     } else {
         git::get_worktree_window_session(handle)
+    };
+    let window_token = if is_session_mode || !context.mux.supports_window_ownership() {
+        None
+    } else {
+        git::get_worktree_window_token(handle)
     };
     let kind = crate::multiplexer::handle::mode_label(mode);
 
@@ -196,18 +324,66 @@ pub fn cleanup(
             &target_name,
             mode,
             parent_session.as_deref(),
+            window_token.as_deref(),
+            worktree_path,
         )?
     } else {
         None
     };
     let running_inside_target = current_matching_target.is_some();
+    let current_pane_id = if mux_running {
+        context.mux.current_pane_id()
+    } else {
+        None
+    };
+    let active_pane_id = if mux_running {
+        context.mux.active_pane_id()
+    } else {
+        None
+    };
+    let active_pane_info = active_pane_id
+        .as_deref()
+        .and_then(|pane_id| context.mux.get_live_pane_info(pane_id).ok().flatten());
+    let source_target_is_active = match (&current_matching_target, &active_pane_info) {
+        (Some((_, Some(target_id))), Some(info)) if mode == MuxMode::Window => {
+            info.window_id.as_ref() == Some(target_id)
+        }
+        (Some((_, Some(target_id))), Some(info)) if mode == MuxMode::Session => {
+            info.session_id.as_ref() == Some(target_id)
+        }
+        (Some((target_name, None)), Some(info)) if mode == MuxMode::Window => {
+            info.window.as_ref() == Some(target_name)
+        }
+        (Some((target_name, None)), Some(info)) if mode == MuxMode::Session => {
+            info.session.as_ref() == Some(target_name)
+        }
+        _ => false,
+    };
+    info!(
+        handle = handle,
+        target_name = target_name,
+        mode = kind,
+        parent_session = ?parent_session,
+        current_pane_id = ?current_pane_id,
+        current_matching_target = ?current_matching_target,
+        running_inside_target,
+        source_target_is_active,
+        active_pane_id = ?active_pane_id,
+        active_session = ?active_pane_info.as_ref().and_then(|info| info.session.as_deref()),
+        active_session_id = ?active_pane_info.as_ref().and_then(|info| info.session_id.as_deref()),
+        active_window = ?active_pane_info.as_ref().and_then(|info| info.window.as_deref()),
+        active_window_id = ?active_pane_info.as_ref().and_then(|info| info.window_id.as_deref()),
+        "cleanup:mux focus context"
+    );
 
     let mut result = CleanupResult {
         tmux_window_killed: false,
         worktree_removed: false,
         local_branch_deleted: false,
+        source_target_is_active,
         window_to_close_later: None,
         window_target_to_close_later: None,
+        target_id_to_close_later: None,
         trash_path_to_delete: None,
         deferred_cleanup: None,
     };
@@ -222,37 +398,13 @@ pub fn cleanup(
         // Skip if the worktree directory doesn't exist (e.g., user manually deleted it).
         // Skip if --no-hooks is set (e.g., RPC-triggered merge).
         if worktree_path.exists() && !no_hooks {
-            if let Some(pre_remove_hooks) = &context.config.pre_remove {
-                info!(
-                    branch = branch_name,
-                    count = pre_remove_hooks.len(),
-                    "cleanup:running pre-remove hooks"
-                );
-                // Resolve absolute paths for environment variables.
-                // canonicalize() ensures symlinks are resolved and paths are absolute.
-                let abs_worktree_path = worktree_path
-                    .canonicalize()
-                    .unwrap_or_else(|_| worktree_path.to_path_buf());
-                let abs_project_root = context
-                    .main_worktree_root
-                    .canonicalize()
-                    .unwrap_or_else(|_| context.main_worktree_root.clone());
-                let worktree_path_str = abs_worktree_path.to_string_lossy();
-                let project_root_str = abs_project_root.to_string_lossy();
-                let hook_env = [
-                    ("WORKMUX_HANDLE", handle),
-                    ("WM_HANDLE", handle),
-                    ("WM_WORKTREE_PATH", worktree_path_str.as_ref()),
-                    ("WM_PROJECT_ROOT", project_root_str.as_ref()),
-                ];
-                for command in pre_remove_hooks {
-                    // Run the hook with the worktree path as the working directory.
-                    // This allows for relative paths like `node_modules` in the command.
-                    cmd::shell_command_with_env(command, worktree_path, &hook_env).with_context(
-                        || format!("Failed to run pre-remove command: '{}'", command),
-                    )?;
-                }
-            }
+            run_pre_remove_hooks(
+                context,
+                handle,
+                worktree_path,
+                branch_name,
+                show_hook_output,
+            )?;
         } else {
             debug!(
                 path = %worktree_path.display(),
@@ -305,25 +457,8 @@ pub fn cleanup(
             info!(branch = branch_name, path = %worktree_path.display(), "cleanup:worktree directory removed");
         }
 
-        // Clean up prompt files (handles both legacy fixed names and timestamped names)
-        // Matches: workmux-prompt-{name}.md and workmux-prompt-{name}-{timestamp}.md
-        let temp_dir = std::env::temp_dir();
-        let prefix = format!("workmux-prompt-{}", branch_name);
-        if let Ok(entries) = std::fs::read_dir(&temp_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if let Some(filename) = path.file_name().and_then(|n| n.to_str())
-                    && filename.starts_with(&prefix)
-                    && filename.ends_with(".md")
-                {
-                    if let Err(e) = std::fs::remove_file(&path) {
-                        warn!(path = %path.display(), error = %e, "cleanup:failed to remove prompt file");
-                    } else {
-                        debug!(path = %path.display(), "cleanup:prompt file removed");
-                    }
-                }
-            }
-        }
+        // Clean up prompt files immediately (harmless, doesn't affect CWD)
+        cleanup_prompt_files(branch_name);
 
         // 2. Remove any worktree lock before pruning.
         // Git creates a "locked" file during `git worktree add` (with content "initializing")
@@ -385,7 +520,7 @@ pub fn cleanup(
     };
 
     if running_inside_target {
-        let current_target = current_matching_target.unwrap();
+        let (current_target, current_target_id) = current_matching_target.unwrap();
         info!(
             branch = branch_name,
             current_target = current_target,
@@ -396,22 +531,26 @@ pub fn cleanup(
         // Find and kill all OTHER matching windows (not the current one)
         // Note: Sessions don't have duplicates like windows, so skip for session mode
         if mux_running && !is_session_mode {
-            let matching_windows = find_matching_windows(
+            let matching_windows = find_matching_window_targets(
                 context.mux.as_ref(),
                 &context.prefix,
                 &target_name,
                 parent_session.as_deref(),
+                window_token.as_deref(),
+                worktree_path,
             )?;
             let mut killed_count = 0;
-            for window in &matching_windows {
-                if window != &current_target {
-                    let duplicate_target =
-                        WindowTarget::new(window.clone(), parent_session.clone());
-                    if let Err(e) = context.mux.kill_window_target(&duplicate_target) {
-                        warn!(window = window, error = %e, "cleanup:failed to kill duplicate window");
+            for target in &matching_windows {
+                let is_current = match (&target.window_id, &current_target_id) {
+                    (Some(candidate), Some(current)) => candidate == current,
+                    _ => target.full_name == current_target,
+                };
+                if !is_current {
+                    if let Err(e) = context.mux.kill_window_target(target) {
+                        warn!(window = target.full_name, error = %e, "cleanup:failed to kill duplicate window");
                     } else {
                         killed_count += 1;
-                        debug!(window = window, "cleanup:killed duplicate window");
+                        debug!(window = target.full_name, "cleanup:killed duplicate window");
                     }
                 }
             }
@@ -425,61 +564,30 @@ pub fn cleanup(
 
         // Store the current window/session name for deferred close
         result.window_to_close_later = Some(current_target.clone());
+        result.target_id_to_close_later = current_target_id.clone();
         if !is_session_mode {
-            result.window_target_to_close_later =
-                Some(WindowTarget::new(current_target, parent_session.clone()));
+            result.window_target_to_close_later = Some(match current_target_id {
+                Some(window_id) => {
+                    WindowTarget::with_id(current_target, parent_session.clone(), window_id)
+                }
+                None => WindowTarget::new(current_target, parent_session.clone()),
+            });
         }
 
         // Run pre-remove hooks synchronously (they need the worktree intact)
         // Skip if --no-hooks is set (e.g., RPC-triggered merge).
-        if worktree_path.exists()
-            && !no_hooks
-            && let Some(pre_remove_hooks) = &context.config.pre_remove
-        {
-            info!(
-                branch = branch_name,
-                count = pre_remove_hooks.len(),
-                "cleanup:running pre-remove hooks"
-            );
-            let abs_worktree_path = worktree_path
-                .canonicalize()
-                .unwrap_or_else(|_| worktree_path.to_path_buf());
-            let abs_project_root = context
-                .main_worktree_root
-                .canonicalize()
-                .unwrap_or_else(|_| context.main_worktree_root.clone());
-            let worktree_path_str = abs_worktree_path.to_string_lossy();
-            let project_root_str = abs_project_root.to_string_lossy();
-            let hook_env = [
-                ("WORKMUX_HANDLE", handle),
-                ("WM_HANDLE", handle),
-                ("WM_WORKTREE_PATH", worktree_path_str.as_ref()),
-                ("WM_PROJECT_ROOT", project_root_str.as_ref()),
-            ];
-            for command in pre_remove_hooks {
-                cmd::shell_command_with_env(command, worktree_path, &hook_env)
-                    .with_context(|| format!("Failed to run pre-remove command: '{}'", command))?;
-            }
+        if worktree_path.exists() && !no_hooks {
+            run_pre_remove_hooks(
+                context,
+                handle,
+                worktree_path,
+                branch_name,
+                show_hook_output,
+            )?;
         }
 
         // Clean up prompt files immediately (harmless, doesn't affect CWD)
-        let temp_dir = std::env::temp_dir();
-        let prefix = format!("workmux-prompt-{}", branch_name);
-        if let Ok(entries) = std::fs::read_dir(&temp_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if let Some(filename) = path.file_name().and_then(|n| n.to_str())
-                    && filename.starts_with(&prefix)
-                    && filename.ends_with(".md")
-                {
-                    if let Err(e) = std::fs::remove_file(&path) {
-                        warn!(path = %path.display(), error = %e, "cleanup:failed to remove prompt file");
-                    } else {
-                        debug!(path = %path.display(), "cleanup:prompt file removed");
-                    }
-                }
-            }
-        }
+        cleanup_prompt_files(branch_name);
 
         // Defer destructive operations (rename, prune, branch delete) until after window/session close.
         // This keeps the worktree path valid so agents can run their hooks.
@@ -545,21 +653,21 @@ pub fn cleanup(
                 }
             } else {
                 // For window mode, find and kill all matching windows (including duplicates)
-                let matching_windows = find_matching_windows(
+                let matching_windows = find_matching_window_targets(
                     context.mux.as_ref(),
                     &context.prefix,
                     &target_name,
                     parent_session.as_deref(),
+                    window_token.as_deref(),
+                    worktree_path,
                 )?;
                 let mut killed_count = 0;
-                for window in &matching_windows {
-                    let duplicate_target =
-                        WindowTarget::new(window.clone(), parent_session.clone());
-                    if let Err(e) = context.mux.kill_window_target(&duplicate_target) {
-                        warn!(window = window, error = %e, "cleanup:failed to kill window");
+                for target in &matching_windows {
+                    if let Err(e) = context.mux.kill_window_target(target) {
+                        warn!(window = target.full_name, error = %e, "cleanup:failed to kill window");
                     } else {
                         killed_count += 1;
-                        debug!(window = window, "cleanup:killed window");
+                        debug!(window = target.full_name, "cleanup:killed window");
                     }
                 }
                 if killed_count > 0 {
@@ -574,11 +682,13 @@ pub fn cleanup(
                     const MAX_RETRIES: u32 = 20;
                     const RETRY_DELAY: Duration = Duration::from_millis(50);
                     for _ in 0..MAX_RETRIES {
-                        let remaining = find_matching_windows(
+                        let remaining = find_matching_window_targets(
                             context.mux.as_ref(),
                             &context.prefix,
                             &target_name,
                             parent_session.as_deref(),
+                            window_token.as_deref(),
+                            worktree_path,
                         )?;
                         if remaining.is_empty() {
                             break;
@@ -653,6 +763,34 @@ fn build_deferred_cleanup_script(dc: &DeferredCleanup) -> String {
     format!("; {}", cmds.join("; "))
 }
 
+fn cleanup_body_for(cleanup_result: &CleanupResult) -> String {
+    let cleanup_script = if let Some(ref dc) = cleanup_result.deferred_cleanup {
+        build_deferred_cleanup_script(dc)
+    } else {
+        cleanup_result
+            .trash_path_to_delete
+            .as_ref()
+            .map(|tp| format!("; rm -rf {}", shell_quote(&tp.to_string_lossy())))
+            .unwrap_or_default()
+    };
+    cleanup_script
+        .strip_prefix("; ")
+        .unwrap_or(&cleanup_script)
+        .to_string()
+}
+
+fn close_and_cleanup_command(kill_cmd: Option<&str>, cleanup_body: &str) -> String {
+    kill_cmd
+        .map(|cmd| {
+            if cleanup_body.is_empty() {
+                cmd.to_string()
+            } else {
+                format!("{} && {}", cmd, cleanup_body)
+            }
+        })
+        .unwrap_or_else(|| cleanup_body.to_string())
+}
+
 /// Navigate to the target branch window and close the source window.
 /// Handles both cases: running inside the source window (async) and outside (sync).
 /// `target_window_name` is the window name of the merge target.
@@ -698,26 +836,47 @@ pub fn navigate_to_target_and_close(
 
     // Generate backend-specific shell commands for deferred scripts.
     // Kill uses source mode, select uses target's detected mode.
-    let kill_source_cmd = if mode == MuxMode::Window {
-        cleanup_result
-            .window_target_to_close_later
-            .as_ref()
-            .map(|target| MuxHandle::shell_kill_window_target_cmd(mux, target))
-            .unwrap_or_else(|| MuxHandle::shell_kill_cmd_full(mux, mode, &source_full))
-            .ok()
-    } else {
-        MuxHandle::shell_kill_cmd_full(mux, mode, &source_full).ok()
-    };
+    let kill_source_cmd = cleanup_result
+        .target_id_to_close_later
+        .as_deref()
+        .and_then(|id| {
+            if mode == MuxMode::Window {
+                mux.shell_close_window_by_id_guard_cmd(id).ok()
+            } else {
+                mux.shell_close_session_by_id_guard_cmd(id).ok()
+            }
+        })
+        .or_else(|| {
+            if mode == MuxMode::Window {
+                cleanup_result
+                    .window_target_to_close_later
+                    .as_ref()
+                    .and_then(|target| MuxHandle::shell_kill_window_target_cmd(mux, target).ok())
+                    .or_else(|| MuxHandle::shell_kill_cmd_full(mux, mode, &source_full).ok())
+            } else {
+                MuxHandle::shell_kill_cmd_full(mux, mode, &source_full).ok()
+            }
+        });
     let select_target_cmd = MuxHandle::shell_select_cmd_full(mux, target_mode, &target_full).ok();
 
-    debug!(
+    info!(
         prefix = prefix,
         target_window_name = target_window_name,
         mux_running = mux_running,
         target_exists = target_exists,
-        kind,
+        target_mode = crate::multiplexer::handle::mode_label(target_mode),
+        target_full = target_full,
+        source_handle = source_handle,
+        source_full = source_full,
+        source_mode = kind,
+        tmux_window_killed = cleanup_result.tmux_window_killed,
+        source_target_is_active = cleanup_result.source_target_is_active,
         window_to_close = ?cleanup_result.window_to_close_later,
+        window_target_to_close = ?cleanup_result.window_target_to_close_later,
+        target_id_to_close = ?cleanup_result.target_id_to_close_later,
         deferred_cleanup = cleanup_result.deferred_cleanup.is_some(),
+        current_pane_id = ?mux.current_pane_id(),
+        active_pane_id = ?mux.active_pane_id(),
         "navigate_to_target_and_close:entry"
     );
 
@@ -726,17 +885,6 @@ pub fn navigate_to_target_and_close(
         if let Some(ref window_to_close) = cleanup_result.window_to_close_later {
             let delay = Duration::from_millis(WINDOW_CLOSE_DELAY_MS);
             let delay_secs = format!("{:.3}", delay.as_secs_f64());
-
-            // Build cleanup script: prefer full deferred cleanup, fall back to trash-only
-            let cleanup_script = if let Some(ref dc) = cleanup_result.deferred_cleanup {
-                build_deferred_cleanup_script(dc)
-            } else {
-                cleanup_result
-                    .trash_path_to_delete
-                    .as_ref()
-                    .map(|tp| format!("; rm -rf {}", shell_quote(&tp.to_string_lossy())))
-                    .unwrap_or_default()
-            };
 
             // For session mode, switch to the last session before killing so
             // the client returns to where the user was previously instead of
@@ -750,17 +898,15 @@ pub fn navigate_to_target_and_close(
                 String::new()
             };
 
-            let kill_part = kill_source_cmd
-                .as_ref()
-                .map(|cmd| format!("{}; ", cmd))
-                .unwrap_or_default();
+            let cleanup_body = cleanup_body_for(cleanup_result);
+            let close_and_cleanup =
+                close_and_cleanup_command(kill_source_cmd.as_deref(), &cleanup_body);
 
             let script = format!(
-                "sleep {delay}; {switch}{kill}{cleanup}",
+                "sleep {delay}; {switch}{close_and_cleanup}",
                 delay = delay_secs,
                 switch = switch_last_part,
-                kill = kill_part,
-                cleanup = cleanup_script.strip_prefix("; ").unwrap_or(&cleanup_script),
+                close_and_cleanup = close_and_cleanup,
             );
             debug!(
                 script = script,
@@ -789,38 +935,31 @@ pub fn navigate_to_target_and_close(
         let delay = Duration::from_millis(WINDOW_CLOSE_DELAY_MS);
         let delay_secs = format!("{:.3}", delay.as_secs_f64());
 
-        // Build cleanup script: prefer full deferred cleanup, fall back to trash-only
-        let cleanup_script = if let Some(ref dc) = cleanup_result.deferred_cleanup {
-            build_deferred_cleanup_script(dc)
-        } else {
-            cleanup_result
-                .trash_path_to_delete
+        // Select the target before closing the source target the active client is using.
+        let select_part = if cleanup_result.source_target_is_active {
+            select_target_cmd
                 .as_ref()
-                .map(|tp| format!("; rm -rf {}", shell_quote(&tp.to_string_lossy())))
+                .map(|cmd| format!("{}; ", cmd))
                 .unwrap_or_default()
+        } else {
+            String::new()
         };
 
-        // Navigate to target window before killing source
-        let select_part = select_target_cmd
-            .as_ref()
-            .map(|cmd| format!("{}; ", cmd))
-            .unwrap_or_default();
-
-        let kill_part = kill_source_cmd
-            .as_ref()
-            .map(|cmd| format!("{}; ", cmd))
-            .unwrap_or_default();
+        let cleanup_body = cleanup_body_for(cleanup_result);
+        let close_and_cleanup =
+            close_and_cleanup_command(kill_source_cmd.as_deref(), &cleanup_body);
 
         let script = format!(
-            "sleep {delay}; {select}{kill}{cleanup}",
+            "sleep {delay}; {select}{close_and_cleanup}",
             delay = delay_secs,
             select = select_part,
-            kill = kill_part,
-            cleanup = cleanup_script.strip_prefix("; ").unwrap_or(&cleanup_script),
+            close_and_cleanup = close_and_cleanup,
         );
-        debug!(
+        info!(
             script = script,
-            kind, "navigate_to_target_and_close:nav_and_kill_script"
+            kind,
+            source_target_is_active = cleanup_result.source_target_is_active,
+            "navigate_to_target_and_close:nav_and_kill_script"
         );
 
         match mux.run_deferred_script(&script) {
@@ -838,15 +977,13 @@ pub fn navigate_to_target_and_close(
             ),
         }
     } else if !cleanup_result.tmux_window_killed {
-        // Running outside and targets weren't killed yet (shouldn't happen normally)
-        // but handle it for completeness
-        let target = MuxHandle::new(mux, target_mode, prefix, target_window_name);
-        target.select()?;
         info!(
             handle = source_handle,
             target = target_window_name,
             kind,
-            "cleanup:navigated to target branch",
+            current_pane_id = ?mux.current_pane_id(),
+            active_pane_id = ?mux.active_pane_id(),
+            "cleanup:skipped target selection because source target was not deferred"
         );
     }
 

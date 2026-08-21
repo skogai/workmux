@@ -80,6 +80,13 @@ pub fn create(context: &WorkflowContext, args: CreateArgs) -> Result<CreateResul
     // Pre-flight checks
     context.ensure_mux_running()?;
 
+    let placement_window_id =
+        if options.mode == MuxMode::Window && options.window_session_name.is_none() {
+            setup::resolve_window_placement_target(context.mux.as_ref(), &context.config)?
+        } else {
+            None
+        };
+
     // Validate backend supports session mode before creating any git state
     if options.mode == MuxMode::Session && context.mux.name() != "tmux" {
         return Err(anyhow!(
@@ -175,6 +182,8 @@ pub fn create(context: &WorkflowContext, args: CreateArgs) -> Result<CreateResul
             target_window_name: options.target_window_name.clone(),
             target_session_name: options.target_session_name.clone(),
             window_session_name: options.window_session_name.clone(),
+            window_token: options.window_token.clone(),
+            primary_window: options.primary_window,
             resume_mode: options.resume_mode.clone(),
         };
 
@@ -188,6 +197,7 @@ pub fn create(context: &WorkflowContext, args: CreateArgs) -> Result<CreateResul
             false,
             mode_override,
             file_only_prompt,
+            agent,
         );
     }
 
@@ -467,6 +477,13 @@ pub fn create(context: &WorkflowContext, args: CreateArgs) -> Result<CreateResul
             )
         })?;
     }
+    if options.mode == MuxMode::Window && context.mux.supports_window_ownership() {
+        options.window_token = Some(git::ensure_worktree_window_token_in(
+            &current_handle,
+            Some(&context.execution_dir),
+        )?);
+        options.primary_window = true;
+    }
     debug!(
         handle = %current_handle,
         mode = mode_str,
@@ -483,7 +500,7 @@ pub fn create(context: &WorkflowContext, args: CreateArgs) -> Result<CreateResul
     if let Some(fork) = fork_source {
         let session_id = fork
             .forker
-            .fork_conversation(&fork.session, &worktree_path)
+            .prepare_fork(&fork.session, &worktree_path)
             .context("Failed to fork conversation into new worktree")?;
         options.resume_mode =
             crate::multiplexer::types::ResumeMode::ForkSession(session_id.clone());
@@ -548,7 +565,7 @@ pub fn create(context: &WorkflowContext, args: CreateArgs) -> Result<CreateResul
         &context.config,
         &options_with_prompt,
         agent,
-        None,
+        placement_window_id,
     )?;
     result.base_branch = base_branch_for_creation.clone();
     info!(
@@ -663,9 +680,12 @@ pub fn create_with_changes(
                 branch_name,
                 &create_result.resolved_handle,
                 &create_result.worktree_path,
-                true,  // force
-                false, // keep_branch
-                false, // no_hooks: run hooks normally for rollback
+                cleanup::CleanupOptions {
+                    force: true,
+                    keep_branch: false,
+                    no_hooks: false,
+                    show_hook_output: true,
+                },
             )
             .context(
                 "Rollback failed: could not clean up the new worktree. Please do so manually.",
@@ -700,13 +720,11 @@ mod tests {
         PaneSetupOptions, PaneSetupResult,
     };
     use crate::multiplexer::{Multiplexer, PaneHandshake};
+    use crate::test_support;
     use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
-    use std::process::Command;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::time::Duration;
-
-    static CWD_LOCK: Mutex<()> = Mutex::new(());
 
     struct TestMux;
 
@@ -815,18 +833,6 @@ mod tests {
             Ok(Vec::new())
         }
 
-        fn find_last_window_with_prefix(&self, _prefix: &str) -> Result<Option<String>> {
-            Ok(None)
-        }
-
-        fn find_last_window_with_base_handle(
-            &self,
-            _prefix: &str,
-            _base_handle: &str,
-        ) -> Result<Option<String>> {
-            Ok(None)
-        }
-
         fn wait_until_windows_closed(&self, _full_window_names: &[String]) -> Result<()> {
             Ok(())
         }
@@ -855,16 +861,11 @@ mod tests {
             None
         }
 
-        fn send_keys(&self, _pane_id: &str, _command: &str) -> Result<()> {
+        fn send_text_fragment(&self, _pane_id: &str, _text: &str) -> Result<()> {
             Ok(())
         }
 
-        fn send_keys_to_agent(
-            &self,
-            _pane_id: &str,
-            _command: &str,
-            _agent: Option<&str>,
-        ) -> Result<()> {
+        fn send_enter(&self, _pane_id: &str) -> Result<()> {
             Ok(())
         }
 
@@ -872,7 +873,7 @@ mod tests {
             Ok(())
         }
 
-        fn paste_multiline(&self, _pane_id: &str, _content: &str) -> Result<()> {
+        fn paste_text(&self, _pane_id: &str, _content: &str) -> Result<()> {
             Ok(())
         }
 
@@ -941,90 +942,64 @@ mod tests {
         }
     }
 
-    fn run_git(repo: &Path, args: &[&str]) {
-        let output = Command::new("git")
-            .current_dir(repo)
-            .args(args)
-            .output()
-            .expect("git command should run");
-        assert!(
-            output.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    fn init_repo(dir: &Path) {
-        let output = Command::new("git")
-            .args(["init", "-b", "main"])
-            .current_dir(dir)
-            .output()
-            .expect("git init should run");
-        assert!(
-            output.status.success(),
-            "git init failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        run_git(dir, &["config", "user.email", "test@example.com"]);
-        run_git(dir, &["config", "user.name", "Test User"]);
-        std::fs::write(dir.join("README.md"), "test\n").unwrap();
-        run_git(dir, &["add", "README.md"]);
-        run_git(dir, &["commit", "-m", "initial"]);
-    }
-
     #[test]
     fn workflow_create_uses_explicit_repo_not_process_cwd() {
-        let _guard = CWD_LOCK.lock().unwrap();
-        let original_cwd = std::env::current_dir().unwrap();
-        let temp = tempfile::tempdir().unwrap();
-        let repo_a = temp.path().join("repo-a");
-        let repo_b = temp.path().join("repo-b");
-        let non_repo = temp.path().join("not-a-repo");
-        std::fs::create_dir_all(&repo_a).unwrap();
-        std::fs::create_dir_all(&repo_b).unwrap();
-        std::fs::create_dir_all(&non_repo).unwrap();
-        init_repo(&repo_a);
-        init_repo(&repo_b);
+        const TEST_NAME: &str =
+            "workflow::create::tests::workflow_create_uses_explicit_repo_not_process_cwd";
+        if !test_support::is_isolated_child(TEST_NAME) {
+            let temp = tempfile::tempdir().unwrap();
+            let repo_a = temp.path().join("repo-a");
+            let repo_b = temp.path().join("repo-b");
+            let non_repo = temp.path().join("not-a-repo");
+            std::fs::create_dir_all(&repo_a).unwrap();
+            std::fs::create_dir_all(&repo_b).unwrap();
+            std::fs::create_dir_all(&non_repo).unwrap();
+            test_support::init_repo(&repo_a);
+            test_support::init_repo(&repo_b);
 
-        std::env::set_current_dir(&non_repo).unwrap();
-        let result = (|| {
-            let config = Config::default();
-            let ctx =
-                WorkflowContext::new_in(&repo_b, config.clone(), Arc::new(TestMux), None).unwrap();
-            let mut options = SetupOptions::new(false, false, false);
-            options.focus_window = false;
-            let result = create(
-                &ctx,
-                CreateArgs {
-                    branch_name: "feature",
-                    handle: "feature",
-                    base_branch: Some("main"),
-                    remote_branch: None,
-                    pr_number: None,
-                    prompt: None,
-                    options,
-                    mode_override: None,
-                    agent: None,
-                    is_explicit_name: false,
-                    prompt_file_only: false,
-                    fork_source: None,
-                },
-            )
-            .unwrap();
+            test_support::run_isolated_test(TEST_NAME, &non_repo, &[("WM_TEST_TEMP", temp.path())]);
+            return;
+        }
 
-            assert!(result.worktree_path.exists());
-            assert_eq!(
-                git::get_worktree_meta_in("feature", "mode", Some(&repo_b)).as_deref(),
-                Some("window")
-            );
-            assert!(!git::branch_exists_in("feature", Some(&repo_a)).unwrap());
-            assert_eq!(
-                std::env::current_dir().unwrap(),
-                non_repo.canonicalize().unwrap()
-            );
-        })();
-        std::env::set_current_dir(original_cwd).unwrap();
-        result
+        println!("{}", test_support::ISOLATED_TEST_CANARY);
+        let temp = std::env::var_os("WM_TEST_TEMP").map(PathBuf::from).unwrap();
+        let repo_a = temp.join("repo-a");
+        let repo_b = temp.join("repo-b");
+        let non_repo = temp.join("not-a-repo");
+        assert_eq!(
+            std::env::current_dir().unwrap(),
+            non_repo.canonicalize().unwrap()
+        );
+
+        let config = Config::default();
+        let ctx =
+            WorkflowContext::new_in(&repo_b, config.clone(), Arc::new(TestMux), None).unwrap();
+        let mut options = SetupOptions::new(false, false, false);
+        options.focus_window = false;
+        let result = create(
+            &ctx,
+            CreateArgs {
+                branch_name: "feature",
+                handle: "feature",
+                base_branch: Some("main"),
+                remote_branch: None,
+                pr_number: None,
+                prompt: None,
+                options,
+                mode_override: None,
+                agent: None,
+                is_explicit_name: false,
+                prompt_file_only: false,
+                fork_source: None,
+            },
+        )
+        .unwrap();
+
+        assert!(result.worktree_path.exists());
+        assert_eq!(
+            git::get_worktree_meta_in("feature", "mode", Some(&repo_b)).as_deref(),
+            Some("window")
+        );
+        assert!(!git::branch_exists_in("feature", Some(&repo_a)).unwrap());
     }
 }

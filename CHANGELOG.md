@@ -1,7 +1,8 @@
 ---
+title: "Changelog"
 description: Release notes and version history for workmux
+editUrl: https://github.com/raine/workmux/edit/main/CHANGELOG.md
 ---
-
 <!-- skipped: v0.1.167 -->
 <!-- skipped: v0.1.161 -->
 <!-- skipped: v0.1.160 -->
@@ -20,7 +21,212 @@ description: Release notes and version history for workmux
 <!-- skipped: v0.1.25 -->
 <!-- skipped: v0.1.8 -->
 
-# Changelog
+## v0.1.243 (2026-08-21)
+
+- Add Grok (SpaceXAI) as a supported agent for status tracking, interactive
+  prompt injection, and skills. `workmux setup` installs status hooks and
+  bundled skills under `~/.grok/` or `$GROK_HOME`.
+  ([#207](https://github.com/raine/workmux/pull/207))
+- `workmux add --fork` works with Codex. Bare `--fork` picks the Codex session
+  you are in, or the most recent one recorded for the current worktree, and
+  `--fork=<id>` takes a session ID or an unambiguous prefix.
+  ([#229](https://github.com/raine/workmux/issues/229))
+- The dashboard agents table can be reordered and trimmed with the
+  `dashboard.agent_columns` option.
+  ([#225](https://github.com/raine/workmux/pull/225))
+- `workmux add --pr` accepts pull request URLs from GitHub Enterprise
+  installations, not only github.com.
+- Passing `-a`/`--agent` no longer replaces explicitly configured pane commands
+  such as `nvim`, which also stops a second agent from being spawned. The agent
+  goes into a plain shell pane, and layouts where every pane has a command are
+  left as they are. ([#243](https://github.com/raine/workmux/issues/243))
+- Fix the prompt being injected twice into panes whose command is written out
+  literally as the agent's own command.
+  ([#242](https://github.com/raine/workmux/pull/242))
+
+## v0.1.242 (2026-08-20)
+
+- `workmux setup` installs the Copilot CLI status hook once at the user level
+  (`~/.copilot/hooks/workmux-status.json`), so pane status tracking works in
+  every repository without per-repository setup. Requires Copilot CLI 0.0.422 or
+  later, and unrelated hooks in that file are preserved. If a repository still
+  has a `.github/hooks/workmux-status` directory, remove it to avoid running the
+  hook twice. ([#247](https://github.com/raine/workmux/issues/247))
+
+## v0.1.241 (2026-08-20)
+
+- Harden Git handling across sandbox backends. Container guests can no longer
+  modify shared Git configuration or hooks, while normal commits and branch
+  operations continue to work. Workmux host Git operations also ignore
+  repository-controlled hooks and executable Git settings.
+- Freeze the effective configuration when a sandbox session starts, preventing
+  guest changes to `.workmux.yaml` from altering host-side spawn, status, merge,
+  or close operations during that session.
+
+## v0.1.240 (2026-08-19)
+
+- Apply configured pane `percentage` values in the Kitty backend, so layouts
+  split the same way they do in tmux. Percentage sizing requires Kitty's
+  `splits` layout; absolute `size` values remain unsupported there.
+  ([#239](https://github.com/raine/workmux/issues/239))
+- Treat custom tmux `status_icons` as plain text when clearing a status on pane
+  focus, so icons containing tmux syntax work as written.
+
+## v0.1.239 (2026-08-18)
+
+- Set `sidebar.dim_stale: false` to keep stale sidebar rows in their normal status colors instead of dimming them. ([#234](https://github.com/raine/workmux/pull/234))
+- Keep OpenCode panes marked as working while any parent or subagent session is active, and avoid false completion indicators from untracked or deleted sessions. ([#235](https://github.com/raine/workmux/pull/235))
+- Detect outdated Pi and Oh My Pi status extensions during `workmux setup` and offer to replace them, preventing excessive status update processes from older extensions.
+
+## v0.1.237 (2026-08-09)
+
+- Make `workmux status --json` return a versioned observation object instead of
+  an array, with scope and state-file diagnostics. Unresolved explicit targets
+  return partial results with a nonzero exit status. ([#210](https://github.com/raine/workmux/issues/210))
+- Treat `<global>` as empty when the corresponding global hook or file-operation
+  list is unset, allowing shared project configs to work without matching global
+  values. ([#224](https://github.com/raine/workmux/issues/224))
+
+## v0.1.236 (2026-08-08)
+
+- Show working, waiting, and done status icons in Zellij tab titles. ([#220](https://github.com/raine/workmux/pull/220))
+- Keep agent status updates tied to the correct pane when background hooks run without `TMUX_PANE` (seems to happens with Claude Code occasionally).
+- Track Codex subagents through new dedicated stop hooks, keeping the pane marked as working until the root turn finishes.
+- Place new tmux windows in the session whose pane paths best match the current directory when pane context is unavailable, and return an actionable error when multiple sessions match equally well.
+
+## v0.1.235 (2026-08-07)
+
+- Close and remove the correct tmux windows even after they are renamed, without affecting unrelated windows that reuse the original name. ([#212](https://github.com/raine/workmux/issues/212))
+- Redraw the full sidebar cleanly after terminal resizes, preventing fragments of the previous layout from remaining on screen.
+- Prevent sidebar auto-exit from killing the active pane in another window. ([#219](https://github.com/raine/workmux/issues/219))
+
+## v0.1.234 (2026-08-04)
+
+- Sort sidebar rows by recent activity or tmux window order with `sidebar.sort`, and show native tmux window numbers in custom layouts with `{window_index}`. ([#214](https://github.com/raine/workmux/issues/214)) ([#215](https://github.com/raine/workmux/pull/215))
+- Prevent filesystem reads from triggering continuous sidebar refreshes on Linux, eliminating config reload loops and unnecessary CPU use. ([#217](https://github.com/raine/workmux/issues/217)) ([#218](https://github.com/raine/workmux/pull/218))
+- Keep agent views available and clean up stale state when a tmux pane disappears. ([#213](https://github.com/raine/workmux/issues/213))
+- Preserve the exact spelling and capitalization of parent tmux session names passed to `workmux add` or `workmux open`.
+- Accept branch names from automatic naming commands that exit without reading the prompt from stdin.
+- Let bundled agent skills dispatch cross-project worktrees directly into the requested tmux session without an intermediate window.
+
+## v0.1.233 (2026-08-02)
+
+- Preserve valid auto-generated Git branch names, including slash-separated names such as `fix/issue-123`. ([#206](https://github.com/raine/workmux/issues/206))
+- Include agent type, working directory, tmux session and window, and last-update time in `workmux status --json`. ([#210](https://github.com/raine/workmux/issues/210))
+- Keep agents visible in status views when a tmux pane query fails temporarily. ([#209](https://github.com/raine/workmux/issues/209))
+
+## v0.1.232 (2026-07-31)
+
+- Use the mouse throughout the dashboard to switch tabs, select or open rows, run actions, scroll previews and diffs, and navigate files.
+- Show GitHub checks for remote branches without pull requests in the sidebar and dashboard, including failure indicators for main branches.
+- Keep sidebar GitHub status refreshes efficient across linked worktrees, reducing redundant requests for the same repository.
+- Keep the dashboard's current-session filter tied to the active tmux session when opened in a popup.
+- Make dashboard selections and elapsed times easier to scan with clearer highlighting and subdued long-running timers.
+
+## v0.1.231 (2026-07-28)
+
+- Clear acknowledged waiting or completed statuses from the sidebar immediately when you focus an agent pane.
+
+## v0.1.230 (2026-07-28)
+
+- Prevent `workmux merge` from deleting the main worktree when its branch is selected as the merge source. ([#204](https://github.com/raine/workmux/issues/204))
+
+## v0.1.229 (2026-07-26)
+
+- Run Docker or Podman sandboxes with an alternative OCI runtime such as Kata Containers for hardware-backed VM isolation by setting `sandbox.container.oci_runtime` in the global config. ([#196](https://github.com/raine/workmux/issues/196)) ([#198](https://github.com/raine/workmux/pull/198))
+
+## v0.1.228 (2026-07-26)
+
+- Use Antigravity CLI (`agy`) with automatic detection, prompt injection, branch name generation, and status tracking setup. ([#168](https://github.com/raine/workmux/issues/168)) ([#183](https://github.com/raine/workmux/pull/183))
+- See Codex permission prompts as waiting in the sidebar and dashboard. ([#197](https://github.com/raine/workmux/issues/197))
+- Set `base_branch: auto` to create new worktrees from each repository's effective main branch. ([#199](https://github.com/raine/workmux/issues/199))
+
+## v0.1.227 (2026-07-26)
+
+- Prevent stale sidebar pane cleanup from displaying harmless tmux errors.
+
+## v0.1.226 (2026-07-25)
+
+- Show linked worktree ages in `workmux list` when using Linux musl builds.
+
+## v0.1.225 (2026-07-23)
+
+- Configure Zellij worktrees with stacked panes and custom pane names. ([#190](https://github.com/raine/workmux/pull/190))
+- Keep sidebar idle CPU usage low when no pull request data is available.
+
+## v0.1.224 (2026-07-18)
+
+- Check out a pull request by passing its full GitHub URL to `workmux add --pr`, in addition to using its number.
+- Keep the configured top sidebar height accurate when tmux pane titles are shown.
+
+## v0.1.223 (2026-07-17)
+
+- Update the sidebar's active agent marker more quickly when navigation hotkeys switch tmux windows.
+- Let the bundled merge and rebase skills safely include or preserve staged, unstaged, and untracked changes.
+- Merge completed agents sooner in coordinated workflows instead of waiting for every agent to finish.
+
+## v0.1.222 (2026-07-15)
+
+- Keep dashboard refreshes responsive after multiplexer restarts while preserving agent state for `workmux resurrect`.
+
+## v0.1.221 (2026-07-13)
+
+- Ask for confirmation before quitting the sidebar, preventing accidental quit keypresses from closing all sidebar panes.
+- Keep the dashboard display intact when pre-remove hooks print output during worktree removal or bulk sweeps.
+
+## v0.1.220 (2026-07-12)
+
+- Preview the resolved worktree path, branch, base, multiplexer target, file operations, and post-create hooks with `workmux add --dry-run`, without creating or modifying anything.
+
+## v0.1.219 (2026-07-12)
+
+- The bundled workmux skill can guide coding agents to check out GitHub pull requests into new worktrees with `workmux add --pr`.
+
+## v0.1.218 (2026-07-02)
+
+- Add a sidebar filter for switching between all sessions and the current tmux session, with jump navigation that works across sessions. ([#124](https://github.com/raine/workmux/pull/124))
+- Add `window_placement` to choose whether new tmux windows open next to the current window or at the right edge of the session.
+- Keep PR numbers and states visible in `workmux list --pr` when GitHub check rollup queries fail.
+- Make concurrent agent state writes safer, preventing overlapping updates from clobbering each other. ([#188](https://github.com/raine/workmux/pull/188))
+- Keep Nix package builds reliable in sandboxed build environments.
+
+## v0.1.217 (2026-06-29)
+
+- Keep the sidebar spinner moving while panes are active. ([#180](https://github.com/raine/workmux/issues/180))
+- Respect configured sidebar width and height instead of replacing them with synced resize values. ([#172](https://github.com/raine/workmux/pull/172))
+- Install the Pi agent sandbox from the current package name. ([#179](https://github.com/raine/workmux/pull/179))
+- Recover automatically when a tmux resize leaves the sidebar excessively wide.
+
+## v0.1.216 (2026-06-28)
+
+- Fix Codex status tracking when hooks run without tmux environment details, so Codex agents appear in `workmux list` and the sidebar. ([#187](https://github.com/raine/workmux/issues/187))
+- Keep Codex sidebar status accurate for subagents, so panes stay working while parent work continues and clear when the root turn finishes. ([#170](https://github.com/raine/workmux/issues/170))
+
+## v0.1.215 (2026-06-26)
+
+- Place new tmux windows from `workmux add` immediately beside the calling window, keeping new worktrees easy to find.
+
+## v0.1.214 (2026-06-26)
+
+- Add `workmux rebase` to rebase a worktree onto its saved base branch, with automatic fallback to the configured main branch.
+- Add `workmux sidebar --position <left|top>` to choose sidebar placement when enabling the sidebar.
+- Add structured [named agent profiles](https://workmux.raine.dev/guide/agents#named-agents) with separate `type`, `command`, `args`, and `env` fields, including `from_env` values and `<agent:name>` pane placeholders.
+- Keep named agent profiles stable across repeated launches, so profile commands and arguments are not mutated between runs.
+- Preserve the current tmux focus when merging a worktree from an inactive window.
+- Place new tmux windows beside the current window for more predictable navigation.
+
+## v0.1.213 (2026-06-12)
+
+- Add first-party Oh My Pi (`omp`) support for prompt injection, status setup with waiting detection, skills, and sandbox credential mounts. ([#177](https://github.com/raine/workmux/pull/177))
+- Fix dashboard paste handling so pasted input is processed reliably. ([#178](https://github.com/raine/workmux/issues/178))
+- Refresh the sidebar immediately after removing a worktree.
+
+## v0.1.212 (2026-06-06)
+
+- Add an uninstall script that removes workmux hooks, bundled skills, cache, and state data while preserving unrelated agent configuration.
+- Add `workmux reap-agents` to find stale tracked agents and optionally stop their agent process without tearing down the pane.
+- Fix `workmux resurrect` so worktrees that used a non-default agent resume with the same agent after a crash. ([#175](https://github.com/raine/workmux/issues/175))
+- Fix `workmux remove` leaving stale tmux windows behind in some cleanup cases.
 
 ## v0.1.211 (2026-05-22)
 
@@ -339,7 +545,7 @@ description: Release notes and version history for workmux
 - Add `sidebar`: an always-visible agent status panel in a tmux side pane,
   showing live status, git diff stats, and elapsed timers for all agents across
   windows. Toggle with `workmux sidebar`. See the
-  [sidebar guide](https://workmux.raine.dev/guide/dashboard/sidebar)
+  [sidebar guide](https://workmux.raine.dev/guide/sidebar/)
   - Two layout modes: tiles (default) and compact, switchable with `v` or via
     `sidebar.layout` in config
   - Click, scroll, or use keyboard navigation (`j`/`k`/`Enter`) to jump between
@@ -1347,7 +1553,7 @@ description: Release notes and version history for workmux
 
 ## v0.1.3 (2025-11-06)
 
-- Added global configuration support with XDG compliance—you can now set shared
+- Added global configuration support with XDG compliance, so you can set shared
   defaults in `~/.config/workmux/config.yaml` that apply across all projects
 - Project configs can inherit from global settings using `<global>` placeholder
   in lists

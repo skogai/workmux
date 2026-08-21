@@ -2,7 +2,8 @@
 
 use anyhow::Result;
 use ignore::gitignore::Gitignore;
-use notify::{RecursiveMode, Watcher};
+use notify::{EventKindMask, RecursiveMode, Watcher};
+use signal_hook::iterator::{Handle as SignalHandle, Signals};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -17,12 +18,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::cmd::Cmd;
 use crate::config::{Config, SidebarPosition};
 use crate::git::GitStatus;
-use crate::github::PrSummary;
+use crate::github::{CheckSummary, PrSummary};
 use crate::multiplexer::{Multiplexer, create_backend, detect_backend};
 use crate::state::StateStore;
 
-use super::app::SidebarLayoutMode;
-use super::snapshot::{PrPathEntry, build_snapshot};
+use super::app::{SidebarFilterMode, SidebarLayoutMode};
+use super::snapshot::{CheckPathEntry, PrPathEntry, build_snapshot};
 
 /// Compute socket path from instance_id.
 pub fn socket_path(instance_id: &str) -> PathBuf {
@@ -35,13 +36,14 @@ struct TmuxState {
     window_statuses: HashMap<String, Option<String>>,
     active_windows: HashSet<(String, String)>,
     pane_window_ids: HashMap<String, String>,
+    pane_window_indexes: HashMap<String, u32>,
     active_pane_ids: HashSet<String>,
     window_pane_counts: HashMap<String, usize>,
 }
 
 /// Query all sidebar-relevant tmux state in a single command.
 fn query_tmux_state() -> TmuxState {
-    let format = "#{pane_id}\t#{session_name}\t#{window_id}\t#{@workmux_pane_status}\t#{window_active}\t#{session_attached}\t#{pane_active}";
+    let format = "#{pane_id}\t#{session_name}\t#{window_id}\t#{@workmux_pane_status}\t#{window_active}\t#{session_attached}\t#{pane_active}\t#{window_index}";
     let output = Cmd::new("tmux")
         .args(&["list-panes", "-a", "-F", format])
         .run_and_capture_stdout()
@@ -50,6 +52,7 @@ fn query_tmux_state() -> TmuxState {
     let mut window_statuses = HashMap::new();
     let mut active_windows = HashSet::new();
     let mut pane_window_ids = HashMap::new();
+    let mut pane_window_indexes = HashMap::new();
     let mut active_pane_ids = HashSet::new();
     let mut window_pane_counts: HashMap<String, usize> = HashMap::new();
 
@@ -86,6 +89,11 @@ fn query_tmux_state() -> TmuxState {
         };
         window_statuses.insert(pane_id.to_string(), status_val);
         pane_window_ids.insert(pane_id.to_string(), window_id.to_string());
+        // Trailing field so older/newer daemons tolerate each other's lines;
+        // absent or non-numeric values simply leave the index unset.
+        if let Some(index) = parts.next().and_then(|value| value.parse().ok()) {
+            pane_window_indexes.insert(pane_id.to_string(), index);
+        }
         *window_pane_counts.entry(window_id.to_string()).or_default() += 1;
 
         if win_active && sess_attached {
@@ -100,6 +108,7 @@ fn query_tmux_state() -> TmuxState {
         window_statuses,
         active_windows,
         pane_window_ids,
+        pane_window_indexes,
         active_pane_ids,
         window_pane_counts,
     }
@@ -229,6 +238,29 @@ fn read_sidebar_layout_mode(config: &Config) -> Option<SidebarLayoutMode> {
     }
 
     None
+}
+
+/// Read the sidebar filter mode from tmux global, falling back to settings.json.
+fn read_sidebar_filter_mode() -> SidebarFilterMode {
+    if let Ok(output) = Cmd::new("tmux")
+        .args(&["show-option", "-gqv", "@workmux_sidebar_filter"])
+        .run_and_capture_stdout()
+    {
+        let trimmed = output.trim();
+        if !trimmed.is_empty() {
+            return SidebarFilterMode::from_str(trimmed);
+        }
+    }
+
+    // Fall back to persisted setting
+    if let Ok(store) = StateStore::new()
+        && let Ok(settings) = store.load_settings()
+        && let Some(ref mode) = settings.sidebar_filter
+    {
+        return SidebarFilterMode::from_str(mode);
+    }
+
+    SidebarFilterMode::default()
 }
 
 /// Read pane IDs manually marked as sleeping from the tmux global option.
@@ -558,19 +590,73 @@ struct GitWorkerPath {
     is_stale: bool,
 }
 
-/// Info about an active agent path sent to the PR worker.
+/// Info about an active agent path sent to the GitHub worker.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-struct PrWorkerPath {
+struct GithubWorkerPath {
     path: PathBuf,
     branch: String,
 }
 
 type PrPathCache = Arc<Mutex<HashMap<PathBuf, PrPathEntry>>>;
 type PrRepoCache = Arc<Mutex<HashMap<PathBuf, HashMap<String, PrSummary>>>>;
+type CheckPathCache = Arc<Mutex<HashMap<PathBuf, CheckPathEntry>>>;
+type CheckRepoCache = Arc<Mutex<HashMap<PathBuf, HashMap<String, CheckSummary>>>>;
+
+const GITHUB_FETCH_INTERVAL: Duration = Duration::from_secs(30);
+
+fn github_fetch_due(branch_set_changed: bool, elapsed: Duration) -> bool {
+    branch_set_changed || elapsed >= GITHUB_FETCH_INTERVAL
+}
+
+fn github_repo_key(path: &Path) -> Option<PathBuf> {
+    crate::git::get_git_common_dir_in(Some(path))
+        .ok()
+        .and_then(|git_dir| git_dir.canonicalize().ok().or(Some(git_dir)))
+}
+
+fn group_github_branches(
+    entries: &[GithubWorkerPath],
+    repo_keys: &HashMap<PathBuf, PathBuf>,
+) -> HashMap<PathBuf, (PathBuf, Vec<String>)> {
+    let mut grouped = HashMap::new();
+    for entry in entries {
+        if let Some(repo_key) = repo_keys.get(&entry.path) {
+            let (_, branches) = grouped
+                .entry(repo_key.clone())
+                .or_insert_with(|| (entry.path.clone(), Vec::new()));
+            branches.push(entry.branch.clone());
+        }
+    }
+    for (_, branches) in grouped.values_mut() {
+        branches.sort();
+        branches.dedup();
+    }
+    grouped
+}
+
+fn clear_pr_path_cache(path_cache: &PrPathCache) -> bool {
+    if let Ok(mut cache) = path_cache.lock() {
+        let changed = !cache.is_empty();
+        cache.clear();
+        changed
+    } else {
+        false
+    }
+}
+
+fn clear_check_path_cache(path_cache: &CheckPathCache) -> bool {
+    if let Ok(mut cache) = path_cache.lock() {
+        let changed = !cache.is_empty();
+        cache.clear();
+        changed
+    } else {
+        false
+    }
+}
 
 fn publish_pr_path_cache(
-    entries: &[PrWorkerPath],
-    repo_roots: &HashMap<PathBuf, PathBuf>,
+    entries: &[GithubWorkerPath],
+    repo_keys: &HashMap<PathBuf, PathBuf>,
     repo_cache: &HashMap<PathBuf, HashMap<String, PrSummary>>,
     path_cache: &PrPathCache,
     dirty_flag: &Arc<AtomicBool>,
@@ -578,7 +664,7 @@ fn publish_pr_path_cache(
 ) {
     let mut next = HashMap::new();
     for entry in entries {
-        if let Some(repo_root) = repo_roots.get(&entry.path)
+        if let Some(repo_root) = repo_keys.get(&entry.path)
             && let Some(pr) = repo_cache
                 .get(repo_root)
                 .and_then(|prs| prs.get(&entry.branch))
@@ -608,21 +694,68 @@ fn publish_pr_path_cache(
     }
 }
 
-fn spawn_pr_worker(
+fn publish_check_path_cache(
+    entries: &[GithubWorkerPath],
+    repo_keys: &HashMap<PathBuf, PathBuf>,
+    repo_cache: &HashMap<PathBuf, HashMap<String, CheckSummary>>,
+    path_cache: &CheckPathCache,
+    dirty_flag: &Arc<AtomicBool>,
+    wake_tx: &std::sync::mpsc::SyncSender<()>,
+) {
+    let mut next = HashMap::new();
+    for entry in entries {
+        if let Some(repo_root) = repo_keys.get(&entry.path)
+            && let Some(checks) = repo_cache
+                .get(repo_root)
+                .and_then(|checks| checks.get(&entry.branch))
+        {
+            next.insert(
+                entry.path.clone(),
+                CheckPathEntry {
+                    branch: entry.branch.clone(),
+                    summary: checks.clone(),
+                },
+            );
+        }
+    }
+    let changed = if let Ok(mut cache) = path_cache.lock() {
+        if *cache == next {
+            false
+        } else {
+            *cache = next;
+            true
+        }
+    } else {
+        false
+    };
+    if changed {
+        dirty_flag.store(true, Ordering::Relaxed);
+        let _ = wake_tx.try_send(());
+    }
+}
+
+fn spawn_github_worker(
     term: Arc<AtomicBool>,
     dirty_flag: Arc<AtomicBool>,
     wake_tx: std::sync::mpsc::SyncSender<()>,
-) -> (PrPathCache, std::sync::mpsc::Sender<Vec<PrWorkerPath>>) {
+) -> (
+    PrPathCache,
+    CheckPathCache,
+    std::sync::mpsc::Sender<Vec<GithubWorkerPath>>,
+) {
     let path_cache: PrPathCache = Arc::new(Mutex::new(HashMap::new()));
     let path_cache_clone = path_cache.clone();
+    let check_path_cache: CheckPathCache = Arc::new(Mutex::new(HashMap::new()));
+    let check_path_cache_clone = check_path_cache.clone();
     let repo_cache: PrRepoCache = Arc::new(Mutex::new(crate::github::load_pr_cache()));
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<PrWorkerPath>>();
+    let check_repo_cache: CheckRepoCache = Arc::new(Mutex::new(crate::github::load_check_cache()));
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<GithubWorkerPath>>();
 
     thread::spawn(move || {
-        let mut active_entries: Vec<PrWorkerPath> = Vec::new();
-        let mut repo_roots: HashMap<PathBuf, PathBuf> = HashMap::new();
+        let mut active_entries: Vec<GithubWorkerPath> = Vec::new();
+        let mut repo_keys: HashMap<PathBuf, PathBuf> = HashMap::new();
         let mut last_key: Vec<(PathBuf, String)> = Vec::new();
-        let mut last_fetch = Instant::now() - Duration::from_secs(30);
+        let mut last_fetch = Instant::now() - GITHUB_FETCH_INTERVAL;
 
         while !term.load(Ordering::Relaxed) {
             let mut paths_changed = false;
@@ -639,10 +772,10 @@ fn spawn_pr_worker(
             }
 
             if active_entries.is_empty() {
-                if paths_changed {
-                    if let Ok(mut cache) = path_cache_clone.lock() {
-                        cache.clear();
-                    }
+                if paths_changed
+                    && (clear_pr_path_cache(&path_cache_clone)
+                        | clear_check_path_cache(&check_path_cache_clone))
+                {
                     dirty_flag.store(true, Ordering::Relaxed);
                     let _ = wake_tx.try_send(());
                 }
@@ -658,11 +791,14 @@ fn spawn_pr_worker(
             let branch_set_changed = key != last_key;
 
             if paths_changed {
+                let active_paths: HashSet<&PathBuf> =
+                    active_entries.iter().map(|entry| &entry.path).collect();
+                repo_keys.retain(|path, _| active_paths.contains(path));
                 for entry in &active_entries {
-                    if !repo_roots.contains_key(&entry.path)
-                        && let Ok(root) = crate::git::get_repo_root_for(&entry.path)
+                    if !repo_keys.contains_key(&entry.path)
+                        && let Some(repo_key) = github_repo_key(&entry.path)
                     {
-                        repo_roots.insert(entry.path.clone(), root);
+                        repo_keys.insert(entry.path.clone(), repo_key);
                     }
                 }
                 let snapshot = repo_cache
@@ -672,63 +808,96 @@ fn spawn_pr_worker(
                     .unwrap_or_default();
                 publish_pr_path_cache(
                     &active_entries,
-                    &repo_roots,
+                    &repo_keys,
                     &snapshot,
                     &path_cache_clone,
                     &dirty_flag,
                     &wake_tx,
                 );
+                let check_snapshot = check_repo_cache
+                    .lock()
+                    .ok()
+                    .map(|cache| cache.clone())
+                    .unwrap_or_default();
+                publish_check_path_cache(
+                    &active_entries,
+                    &repo_keys,
+                    &check_snapshot,
+                    &check_path_cache_clone,
+                    &dirty_flag,
+                    &wake_tx,
+                );
             }
 
-            if !branch_set_changed && last_fetch.elapsed() < Duration::from_secs(30) {
+            if !github_fetch_due(branch_set_changed, last_fetch.elapsed()) {
                 continue;
             }
 
-            let mut repo_branches: HashMap<PathBuf, Vec<String>> = HashMap::new();
-            for entry in &active_entries {
-                if let Some(repo_root) = repo_roots.get(&entry.path) {
-                    repo_branches
-                        .entry(repo_root.clone())
-                        .or_default()
-                        .push(entry.branch.clone());
-                }
-            }
-            for branches in repo_branches.values_mut() {
-                branches.sort();
-                branches.dedup();
-            }
+            let repo_branches = group_github_branches(&active_entries, &repo_keys);
             if repo_branches.is_empty() {
                 last_key = key;
                 continue;
             }
 
-            let mut fetched = HashMap::new();
-            for (repo_root, branches) in repo_branches {
-                match crate::github::list_prs_for_branches(&repo_root, &branches) {
-                    Ok(prs) => {
-                        fetched.insert(repo_root, prs);
+            let mut fetched_prs = HashMap::new();
+            let mut fetched_checks = HashMap::new();
+            for (repo_key, (query_path, branches)) in repo_branches {
+                match crate::github::list_branch_summaries(&query_path, &branches) {
+                    Ok(summaries) => {
+                        let mut prs = HashMap::new();
+                        let mut checks = HashMap::new();
+                        for (branch, summary) in summaries {
+                            if let Some(pr) = summary.pr {
+                                prs.insert(branch.clone(), pr);
+                            }
+                            if let Some(check_summary) = summary.checks {
+                                checks.insert(branch, check_summary);
+                            }
+                        }
+                        fetched_prs.insert(repo_key.clone(), prs);
+                        fetched_checks.insert(repo_key, checks);
                     }
                     Err(e) => {
-                        tracing::warn!("failed to fetch PRs for {:?}: {}", repo_root, e);
+                        tracing::warn!("failed to fetch GitHub state for {:?}: {}", query_path, e);
                     }
                 }
             }
-            if !fetched.is_empty()
+            if !fetched_prs.is_empty()
                 && let Ok(mut cache) = repo_cache.lock()
             {
-                for (repo_root, prs) in &fetched {
+                for (repo_root, prs) in &fetched_prs {
                     if prs.is_empty() {
                         cache.remove(repo_root);
                     } else {
                         cache.insert(repo_root.clone(), prs.clone());
                     }
                 }
-                crate::github::save_pr_cache(&fetched);
+                crate::github::save_pr_cache(&fetched_prs);
                 publish_pr_path_cache(
                     &active_entries,
-                    &repo_roots,
+                    &repo_keys,
                     &cache,
                     &path_cache_clone,
+                    &dirty_flag,
+                    &wake_tx,
+                );
+            }
+            if !fetched_checks.is_empty()
+                && let Ok(mut cache) = check_repo_cache.lock()
+            {
+                for (repo_root, checks) in &fetched_checks {
+                    if checks.is_empty() {
+                        cache.remove(repo_root);
+                    } else {
+                        cache.insert(repo_root.clone(), checks.clone());
+                    }
+                }
+                crate::github::save_check_cache(&fetched_checks);
+                publish_check_path_cache(
+                    &active_entries,
+                    &repo_keys,
+                    &cache,
+                    &check_path_cache_clone,
                     &dirty_flag,
                     &wake_tx,
                 );
@@ -738,7 +907,12 @@ fn spawn_pr_worker(
         }
     });
 
-    (path_cache, tx)
+    (path_cache, check_path_cache, tx)
+}
+
+/// Configure filesystem watchers for mutation events without read noise.
+fn mutation_watcher_config() -> notify::Config {
+    notify::Config::default().with_event_kinds(EventKindMask::CORE)
 }
 
 /// Spawn a background thread that watches for git changes and updates the cache.
@@ -781,7 +955,7 @@ fn spawn_git_worker(
                     fs_overflow_clone.store(true, Ordering::Relaxed);
                 }
             },
-            notify::Config::default(),
+            mutation_watcher_config(),
         ) {
             Ok(w) => Some(w),
             Err(e) => {
@@ -1008,6 +1182,27 @@ fn spawn_git_worker(
     (cache, tx)
 }
 
+const CONFIG_BASENAMES: [&str; 4] = ["config.yaml", "config.yml", ".workmux.yaml", ".workmux.yml"];
+
+/// Whether a filesystem event on a watched config dir should schedule a
+/// config reload.
+///
+/// Access events must be ignored because reading a config file produces them
+/// on Linux. Reacting to those reads makes each reload schedule another one.
+/// Rescan events reload defensively because their paths may be incomplete.
+fn config_event_triggers_reload(event: &notify::Event) -> bool {
+    if event.need_rescan() {
+        return true;
+    }
+
+    !matches!(event.kind, notify::EventKind::Access(_))
+        && event.paths.iter().any(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| CONFIG_BASENAMES.contains(&n))
+        })
+}
+
 /// Spawn a thread that watches the global config file and per-project
 /// `.workmux.yaml` files and bumps `config_version` whenever a reload succeeds.
 ///
@@ -1028,11 +1223,17 @@ fn spawn_config_watcher(
         let overflow_clone = overflow.clone();
         let mut watcher: notify::RecommendedWatcher = match notify::RecommendedWatcher::new(
             move |event: notify::Result<notify::Event>| {
+                if event
+                    .as_ref()
+                    .is_ok_and(|event| !config_event_triggers_reload(event))
+                {
+                    return;
+                }
                 if let Err(mpsc::TrySendError::Full(_)) = fs_tx.try_send(event) {
                     overflow_clone.store(true, Ordering::Relaxed);
                 }
             },
-            notify::Config::default(),
+            mutation_watcher_config(),
         ) {
             Ok(w) => w,
             Err(e) => {
@@ -1072,8 +1273,6 @@ fn spawn_config_watcher(
                 }
             }
         }
-
-        let interesting_basenames = ["config.yaml", "config.yml", ".workmux.yaml", ".workmux.yml"];
 
         while !term.load(Ordering::Relaxed) {
             // 1. Reconcile per-project watches from incoming path sets.
@@ -1142,12 +1341,7 @@ fn spawn_config_watcher(
 
             match fs_rx.recv_timeout(timeout) {
                 Ok(Ok(event)) => {
-                    let interesting = event.paths.iter().any(|p| {
-                        p.file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| interesting_basenames.contains(&n))
-                    });
-                    if interesting {
+                    if config_event_triggers_reload(&event) {
                         // Lock the deadline on the FIRST event in a burst; do
                         // not slide it forward on every subsequent event.
                         pending_reload_at.get_or_insert(Instant::now() + debounce);
@@ -1336,6 +1530,29 @@ impl InactivityTracker {
     }
 }
 
+fn spawn_signal_listener(
+    term: Arc<AtomicBool>,
+    dirty_flag: Arc<AtomicBool>,
+    wake_tx: mpsc::SyncSender<()>,
+) -> Result<(SignalHandle, thread::JoinHandle<()>)> {
+    let mut signals = Signals::new([signal_hook::consts::SIGTERM, signal_hook::consts::SIGUSR1])?;
+    let handle = signals.handle();
+    let thread = thread::spawn(move || {
+        for signal in signals.forever() {
+            match signal {
+                signal_hook::consts::SIGTERM => term.store(true, Ordering::Relaxed),
+                signal_hook::consts::SIGUSR1 => dirty_flag.store(true, Ordering::Relaxed),
+                _ => continue,
+            }
+            let _ = wake_tx.try_send(());
+            if signal == signal_hook::consts::SIGTERM {
+                break;
+            }
+        }
+    });
+    Ok((handle, thread))
+}
+
 /// Run the sidebar daemon (headless, no TUI).
 pub fn run() -> Result<()> {
     let mux = create_backend(detect_backend());
@@ -1350,18 +1567,17 @@ pub fn run() -> Result<()> {
 
     tracing::info!(instance_id = %instance_id, "sidebar daemon starting");
 
-    // Signal handlers for clean shutdown and dirty notification
+    // Signal state for clean shutdown and dirty notification.
     let term = Arc::new(AtomicBool::new(false));
     let dirty_flag = Arc::new(AtomicBool::new(false));
-    signal_hook::flag::register(signal_hook::consts::SIGTERM, term.clone())?;
-    signal_hook::flag::register(signal_hook::consts::SIGUSR1, dirty_flag.clone())?;
 
-    // Wake channel: replaces the 10ms spin loop. Producers send () to wake the
-    // main loop immediately (SIGUSR1 uses the AtomicBool since signal handlers
-    // can't send on channels; the wake channel handles git worker notifications).
+    // Producers wake the main loop without polling. Signal delivery uses a
+    // dedicated thread because signal handlers cannot send on channels.
     let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel::<()>(1);
-    // Keep a sender alive so recv_timeout won't return Disconnected if the
-    // git worker thread panics (which would spin the main loop at 100% CPU).
+    let (signal_handle, signal_thread) =
+        spawn_signal_listener(term.clone(), dirty_flag.clone(), wake_tx.clone())?;
+    // Keep a sender alive so recv_timeout won't return Disconnected if a
+    // worker thread panics.
     let _wake_tx_keepalive = wake_tx.clone();
 
     let sock_path = socket_path(&instance_id);
@@ -1380,7 +1596,8 @@ pub fn run() -> Result<()> {
     // Background git status worker (shares dirty_flag for immediate broadcast on changes)
     let (git_cache, git_path_tx) =
         spawn_git_worker(term.clone(), dirty_flag.clone(), wake_tx.clone());
-    let (pr_cache, pr_path_tx) = spawn_pr_worker(term.clone(), dirty_flag.clone(), wake_tx);
+    let (pr_cache, check_cache, github_path_tx) =
+        spawn_github_worker(term.clone(), dirty_flag.clone(), wake_tx);
 
     // Store PID so toggle-off can kill us and hooks can signal us
     Cmd::new("tmux")
@@ -1434,16 +1651,23 @@ pub fn run() -> Result<()> {
                 .ok();
             let Some(agents) = agents else { continue };
 
-            let (position, layout_mode) = {
+            let (position, layout_mode, sort) = {
                 let cfg = config.lock().unwrap();
                 (
                     super::read_sidebar_position(&cfg),
                     read_sidebar_layout_mode(&cfg).unwrap_or_default(),
+                    cfg.sidebar.sort.unwrap_or_default(),
                 )
             };
+            let filter_mode = read_sidebar_filter_mode();
             let sleeping_pane_ids = read_sleeping_panes();
             let git_statuses = git_cache.lock().ok().map(|c| c.clone()).unwrap_or_default();
             let pr_statuses = pr_cache.lock().ok().map(|c| c.clone()).unwrap_or_default();
+            let check_statuses = check_cache
+                .lock()
+                .ok()
+                .map(|cache| cache.clone())
+                .unwrap_or_default();
             let captured_panes = gather_captures(&agents, mux.as_ref(), &inactivity_tracker);
             let now = Instant::now();
             let now_ts = SystemTime::now()
@@ -1462,8 +1686,11 @@ pub fn run() -> Result<()> {
                     now_ts,
                     position,
                     layout_mode,
+                    filter_mode,
+                    sort,
                     git_statuses,
                     pr_statuses,
+                    check_statuses,
                     sleeping_pane_ids,
                 },
                 &mut inactivity_tracker,
@@ -1500,22 +1727,19 @@ pub fn run() -> Result<()> {
                 .collect();
             let _ = git_path_tx.send(entries);
 
-            let pr_entries: Vec<PrWorkerPath> = output
+            let github_entries: Vec<GithubWorkerPath> = output
                 .snapshot
                 .agents
                 .iter()
                 .filter_map(|a| {
                     let branch = output.snapshot.git_statuses.get(&a.path)?.branch.as_ref()?;
-                    if branch == "main" || branch == "master" {
-                        return None;
-                    }
-                    Some(PrWorkerPath {
+                    Some(GithubWorkerPath {
                         path: a.path.clone(),
                         branch: branch.clone(),
                     })
                 })
                 .collect();
-            let _ = pr_path_tx.send(pr_entries);
+            let _ = github_path_tx.send(github_entries);
 
             // Update config watcher with current project-config dirs.
             // find_project_config does fs walks, so cache by agent path.
@@ -1556,7 +1780,6 @@ pub fn run() -> Result<()> {
                 .map(|a| a.pane_id.as_str())
                 .collect::<Vec<_>>()
                 .join(" ");
-
             if agent_list != last_agent_list {
                 if !agent_list.is_empty() {
                     let _ = Cmd::new("tmux")
@@ -1586,15 +1809,11 @@ pub fn run() -> Result<()> {
             last_health_log = Instant::now();
         }
 
-        // Block until woken by a producer or next refresh is due.
-        // SIGUSR1 sets dirty_flag (can't use channels from signal handlers),
-        // so we cap the wait at 100ms to check it, but otherwise block fully.
+        // Block until a producer wakes the loop or the next refresh is due.
         let wait = if dirty_pending {
             debounce_interval.saturating_sub(last_refresh.elapsed())
         } else {
-            refresh_interval
-                .saturating_sub(last_refresh.elapsed())
-                .min(Duration::from_millis(100))
+            refresh_interval.saturating_sub(last_refresh.elapsed())
         };
         let _ = wake_rx.recv_timeout(wait);
     }
@@ -1602,6 +1821,9 @@ pub fn run() -> Result<()> {
     if term.load(Ordering::Relaxed) {
         tracing::info!("sidebar daemon exiting: SIGTERM received");
     }
+
+    signal_handle.close();
+    let _ = signal_thread.join();
 
     // Cleanup
     let _ = std::fs::remove_file(&sock_path);
@@ -1634,8 +1856,11 @@ struct TickInput {
     now_ts: u64,
     position: SidebarPosition,
     layout_mode: SidebarLayoutMode,
+    filter_mode: SidebarFilterMode,
+    sort: crate::config::SidebarSort,
     git_statuses: HashMap<PathBuf, GitStatus>,
     pr_statuses: HashMap<PathBuf, PrPathEntry>,
+    check_statuses: HashMap<PathBuf, CheckPathEntry>,
     sleeping_pane_ids: HashSet<String>,
 }
 
@@ -1677,8 +1902,11 @@ fn compute_tick(
         now_ts,
         position,
         layout_mode,
+        filter_mode,
+        sort,
         git_statuses,
         pr_statuses,
+        check_statuses,
         sleeping_pane_ids,
     } = input;
 
@@ -1705,14 +1933,18 @@ fn compute_tick(
         agents,
         &tmux_state.window_statuses,
         &tmux_state.pane_window_ids,
+        &tmux_state.pane_window_indexes,
         tmux_state.active_windows,
         tmux_state.active_pane_ids,
         tmux_state.window_pane_counts,
         position,
         layout_mode,
+        filter_mode,
+        sort,
         status_icons,
         git_statuses,
         pr_statuses,
+        check_statuses,
         &sleeping_pane_ids,
     );
     snapshot.interrupted_pane_ids = interrupted.clone();
@@ -1794,6 +2026,7 @@ mod tests {
             window_name: String::new(),
             pane_id: pane_id.to_string(),
             window_id: String::new(),
+            window_index: None,
             path: PathBuf::new(),
             pane_title: None,
             status: Some(AgentStatus::Working),
@@ -1813,6 +2046,141 @@ mod tests {
     }
 
     #[test]
+    fn github_fetch_is_throttled_between_intervals() {
+        assert!(!github_fetch_due(false, Duration::from_secs(29)));
+        assert!(github_fetch_due(false, Duration::from_secs(30)));
+        assert!(github_fetch_due(true, Duration::ZERO));
+    }
+
+    #[test]
+    fn mutation_watchers_exclude_access_events() {
+        assert_eq!(mutation_watcher_config().event_kinds(), EventKindMask::CORE);
+    }
+
+    #[test]
+    fn config_reload_triggers_on_mutations_of_config_files() {
+        use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
+
+        let config = PathBuf::from("/home/u/.config/workmux/config.yaml");
+        for kind in [
+            notify::EventKind::Modify(ModifyKind::Any),
+            notify::EventKind::Create(CreateKind::File),
+            notify::EventKind::Remove(RemoveKind::File),
+        ] {
+            let event = notify::Event::new(kind).add_path(config.clone());
+            assert!(config_event_triggers_reload(&event), "kind: {kind:?}");
+        }
+
+        let project = notify::Event::new(notify::EventKind::Modify(ModifyKind::Any))
+            .add_path(PathBuf::from("/repo/.workmux.yaml"));
+        assert!(config_event_triggers_reload(&project));
+
+        let atomic_rename = notify::Event::new(notify::EventKind::Modify(ModifyKind::Name(
+            RenameMode::Both,
+        )))
+        .add_path(PathBuf::from("/home/u/.config/workmux/config.yaml.tmp"))
+        .add_path(config);
+        assert!(config_event_triggers_reload(&atomic_rename));
+    }
+
+    #[test]
+    fn config_reload_ignores_access_events_and_other_files() {
+        use notify::event::{AccessKind, AccessMode, ModifyKind};
+
+        let config = PathBuf::from("/home/u/.config/workmux/config.yaml");
+        for kind in [
+            notify::EventKind::Access(AccessKind::Open(AccessMode::Any)),
+            notify::EventKind::Access(AccessKind::Close(AccessMode::Read)),
+            notify::EventKind::Access(AccessKind::Close(AccessMode::Write)),
+        ] {
+            let event = notify::Event::new(kind).add_path(config.clone());
+            assert!(!config_event_triggers_reload(&event), "kind: {kind:?}");
+        }
+
+        let unrelated = notify::Event::new(notify::EventKind::Modify(ModifyKind::Any))
+            .add_path(PathBuf::from("/home/u/.config/workmux/other.txt"));
+        assert!(!config_event_triggers_reload(&unrelated));
+    }
+
+    #[test]
+    fn config_reload_triggers_on_rescan() {
+        let event =
+            notify::Event::new(notify::EventKind::Other).set_flag(notify::event::Flag::Rescan);
+
+        assert!(config_event_triggers_reload(&event));
+    }
+
+    #[test]
+    fn github_branches_are_grouped_by_common_repository() {
+        let first = PathBuf::from("/repo__worktrees/first");
+        let second = PathBuf::from("/repo__worktrees/second");
+        let other = PathBuf::from("/other");
+        let common = PathBuf::from("/repo/.git");
+        let other_common = PathBuf::from("/other/.git");
+        let entries = vec![
+            GithubWorkerPath {
+                path: first.clone(),
+                branch: "feature-a".to_string(),
+            },
+            GithubWorkerPath {
+                path: second.clone(),
+                branch: "feature-b".to_string(),
+            },
+            GithubWorkerPath {
+                path: other.clone(),
+                branch: "main".to_string(),
+            },
+        ];
+        let repo_keys = HashMap::from([
+            (first.clone(), common.clone()),
+            (second, common.clone()),
+            (other.clone(), other_common.clone()),
+        ]);
+
+        let grouped = group_github_branches(&entries, &repo_keys);
+
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(
+            grouped.get(&common),
+            Some(&(
+                first,
+                vec!["feature-a".to_string(), "feature-b".to_string()]
+            ))
+        );
+        assert_eq!(
+            grouped.get(&other_common),
+            Some(&(other, vec!["main".to_string()]))
+        );
+    }
+
+    #[test]
+    fn clear_pr_path_cache_only_reports_content_changes() {
+        let cache: PrPathCache = Arc::new(Mutex::new(HashMap::new()));
+
+        assert!(!clear_pr_path_cache(&cache));
+
+        cache.lock().unwrap().insert(
+            PathBuf::from("/repo"),
+            PrPathEntry {
+                branch: "feature".to_string(),
+                summary: PrSummary {
+                    number: 123,
+                    title: "test".to_string(),
+                    state: "OPEN".to_string(),
+                    is_draft: false,
+                    checks: None,
+                    check_meta: None,
+                    url: None,
+                },
+            },
+        );
+
+        assert!(clear_pr_path_cache(&cache));
+        assert!(cache.lock().unwrap().is_empty());
+        assert!(!clear_pr_path_cache(&cache));
+    }
+
+    #[test]
     fn pr_path_cache_records_branch() {
         let path = PathBuf::from("/repo");
         let repo_root = PathBuf::from("/repo");
@@ -1825,11 +2193,11 @@ mod tests {
             check_meta: None,
             url: None,
         };
-        let entries = vec![PrWorkerPath {
+        let entries = vec![GithubWorkerPath {
             path: path.clone(),
             branch: "feature".to_string(),
         }];
-        let repo_roots = HashMap::from([(path.clone(), repo_root.clone())]);
+        let repo_keys = HashMap::from([(path.clone(), repo_root.clone())]);
         let repo_cache =
             HashMap::from([(repo_root, HashMap::from([("feature".to_string(), summary)]))]);
         let path_cache: PrPathCache = Arc::new(Mutex::new(HashMap::new()));
@@ -1838,7 +2206,7 @@ mod tests {
 
         publish_pr_path_cache(
             &entries,
-            &repo_roots,
+            &repo_keys,
             &repo_cache,
             &path_cache,
             &dirty_flag,
@@ -2199,16 +2567,20 @@ mod tests {
                         window_statuses: HashMap::new(),
                         active_windows: HashSet::new(),
                         pane_window_ids: HashMap::new(),
+                        pane_window_indexes: HashMap::new(),
                         active_pane_ids: HashSet::new(),
                         window_pane_counts: HashMap::new(),
                     },
                     captured_panes: captures,
+                    sort: crate::config::SidebarSort::default(),
                     now,
                     now_ts,
                     position: SidebarPosition::Left,
                     layout_mode: SidebarLayoutMode::default(),
+                    filter_mode: SidebarFilterMode::default(),
                     git_statuses: HashMap::new(),
                     pr_statuses: HashMap::new(),
+                    check_statuses: HashMap::new(),
                     sleeping_pane_ids: HashSet::new(),
                 },
                 tracker,

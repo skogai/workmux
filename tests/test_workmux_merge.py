@@ -11,6 +11,7 @@ from .conftest import (
     write_global_workmux_config,
     write_workmux_config,
 )
+from .support.remote_base import setup_worktree_with_remote_only_base
 
 
 def test_merge_default_strategy_succeeds_and_cleans_up(
@@ -81,6 +82,75 @@ def test_merge_from_within_worktree_succeeds(
     assert window_name not in windows
     branch_list_result = env.run_command(["git", "branch", "--list", branch_name])
     assert branch_name not in branch_list_result.stdout
+
+
+def test_merge_refuses_main_worktree_as_source(
+    mux_server: MuxEnvironment, workmux_exe_path: Path, repo_path: Path
+):
+    """Verifies merge never treats the main worktree as a disposable source."""
+    env = mux_server
+    branch_name = "feature-in-main-worktree"
+    write_workmux_config(repo_path, env=env)
+    env.run_command(["git", "switch", "-c", branch_name], cwd=repo_path)
+    create_commit(env, repo_path, "feat: work in main worktree")
+
+    main_before = env.run_command(
+        ["git", "rev-parse", "main"], cwd=repo_path
+    ).stdout.strip()
+    feature_before = env.run_command(
+        ["git", "rev-parse", branch_name], cwd=repo_path
+    ).stdout.strip()
+
+    def assert_main_worktree_unchanged() -> None:
+        assert repo_path.is_dir()
+        assert (repo_path / ".git").is_dir()
+        assert (
+            env.run_command(
+                ["git", "branch", "--show-current"], cwd=repo_path
+            ).stdout.strip()
+            == branch_name
+        )
+        assert (
+            env.run_command(["git", "rev-parse", "main"], cwd=repo_path).stdout.strip()
+            == main_before
+        )
+        assert (
+            env.run_command(
+                ["git", "rev-parse", branch_name], cwd=repo_path
+            ).stdout.strip()
+            == feature_before
+        )
+        assert not list(repo_path.parent.glob(f".workmux_trash_{repo_path.name}_*"))
+
+    invocations = [
+        {"branch_name": None},
+        {"branch_name": None, "keep": True},
+        {"branch_name": repo_path.name},
+        {"branch_name": branch_name},
+    ]
+    for invocation in invocations:
+        run_workmux_merge(
+            env,
+            workmux_exe_path,
+            repo_path,
+            expect_fail=True,
+            **invocation,
+        )
+        assert_main_worktree_unchanged()
+
+    linked_worktree = repo_path.parent / "observer-worktree"
+    env.run_command(
+        ["git", "worktree", "add", "-b", "observer", str(linked_worktree), "main"],
+        cwd=repo_path,
+    )
+    result = env.run_command(
+        [str(workmux_exe_path), "merge", repo_path.name],
+        check=False,
+        cwd=linked_worktree,
+    )
+    assert result.returncode != 0
+    assert "checked out in the main worktree" in result.stderr
+    assert_main_worktree_unchanged()
 
 
 def test_merge_rebase_strategy_succeeds(
@@ -609,18 +679,10 @@ def test_merge_falls_back_to_main_when_base_is_remote_only(
     """Verifies merge ignores remote-only stored base refs."""
     env = mux_server
     branch_name = "feature/remote-base-child"
-    remote_base = "origin/remote-base"
-    write_workmux_config(repo_path, env=env)
-
-    env.run_command(
-        ["git", "update-ref", f"refs/remotes/{remote_base}", "HEAD"], cwd=repo_path
+    worktree = setup_worktree_with_remote_only_base(
+        env, workmux_exe_path, repo_path, branch_name
     )
-    run_workmux_add(env, workmux_exe_path, repo_path, branch_name)
-    worktree_path = get_worktree_path(repo_path, branch_name)
-    env.run_command(
-        ["git", "config", "--local", f"branch.{branch_name}.workmux-base", remote_base],
-        cwd=repo_path,
-    )
+    worktree_path = worktree.path
 
     commit_msg = "feat: remote base child work"
     create_commit(env, worktree_path, commit_msg)

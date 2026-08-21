@@ -5,19 +5,16 @@
 
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::thread;
 use std::time::Duration;
 
 use crate::cmd::Cmd;
 use crate::config::SplitDirection;
 
-use super::agent;
-use super::handshake::UnixPipeHandshake;
+use super::Multiplexer;
 use super::types::*;
 use super::util;
-use super::{Multiplexer, PaneHandshake};
 
 /// WezTerm pane information from `wezterm cli list --format json`
 #[derive(Debug, Deserialize)]
@@ -108,6 +105,76 @@ impl WezTermBackend {
         Ok(panes)
     }
 
+    /// Get the current foreground process details for a pane tty.
+    fn foreground_process_info(&self, tty_name: Option<&str>) -> (Option<u32>, Option<String>) {
+        let tty = tty_name.map(|t| t.trim_start_matches("/dev/"));
+
+        let pid = tty
+            .and_then(|tty| {
+                Cmd::new("sh")
+                    .args(&[
+                        "-c",
+                        &format!(
+                            "ps -t {} -o pid=,stat= | grep '+' | head -1 | awk '{{print $1}}'",
+                            tty
+                        ),
+                    ])
+                    .run_and_capture_stdout()
+                    .ok()
+            })
+            .and_then(|output| output.trim().parse::<u32>().ok());
+
+        let current_command = tty
+            .and_then(|tty| {
+                Cmd::new("sh")
+                    .args(&[
+                        "-c",
+                        &format!(
+                            "ps -t {} -o stat=,comm= | grep '+' | head -1 | awk '{{print $2}}'",
+                            tty
+                        ),
+                    ])
+                    .run_and_capture_stdout()
+                    .ok()
+            })
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        (pid, current_command)
+    }
+
+    fn live_pane_snapshot(&self, p: &WezTermPane) -> util::LivePaneSnapshot {
+        let (pid, current_command) = self.foreground_process_info(p.tty_name.as_deref());
+        util::LivePaneSnapshot {
+            pane_id: p.pane_id.to_string(),
+            pid,
+            current_command,
+            working_dir: p.cwd_path(),
+            title: p.title.clone(),
+            session: p.workspace.clone(),
+            window: p.tab_title.clone(),
+        }
+    }
+
+    fn tab_panes<'a>(
+        panes: &'a [WezTermPane],
+        tab_title: &str,
+        workspace: Option<&str>,
+    ) -> Vec<&'a WezTermPane> {
+        panes
+            .iter()
+            .filter(|p| p.tab_title == tab_title && workspace.is_none_or(|ws| p.workspace == ws))
+            .collect()
+    }
+
+    fn matching_tab_panes<'a>(
+        &self,
+        panes: &'a [WezTermPane],
+        tab_title: &str,
+    ) -> Vec<&'a WezTermPane> {
+        Self::tab_panes(panes, tab_title, self.current_workspace().as_deref())
+    }
+
     /// Get the current workspace name from the environment.
     /// Returns the workspace of the current pane.
     /// Returns None if not running inside WezTerm or if the pane can't be found.
@@ -142,6 +209,11 @@ impl WezTermBackend {
         let direction_arg = match direction {
             SplitDirection::Horizontal => "--horizontal",
             SplitDirection::Vertical => "--top-level",
+            SplitDirection::Stacked => {
+                return Err(anyhow!(
+                    "split: stacked is only supported by the Zellij backend"
+                ));
+            }
         };
 
         let cwd_str = cwd.to_string_lossy();
@@ -271,15 +343,7 @@ impl Multiplexer for WezTermBackend {
 
     fn kill_window(&self, full_name: &str) -> Result<()> {
         let panes = self.list_panes()?;
-        let current_ws = self.current_workspace();
-
-        // Find all panes in tabs matching this tab_title (filtered by workspace)
-        let tab_panes: Vec<_> = panes
-            .iter()
-            .filter(|p| {
-                p.tab_title == full_name && current_ws.as_ref().is_none_or(|ws| &p.workspace == ws)
-            })
-            .collect();
+        let tab_panes = self.matching_tab_panes(&panes, full_name);
 
         if tab_panes.is_empty() {
             return Ok(()); // Already gone
@@ -297,14 +361,7 @@ impl Multiplexer for WezTermBackend {
 
     fn schedule_window_close(&self, full_name: &str, delay: Duration) -> Result<()> {
         let panes = self.list_panes()?;
-        let current_ws = self.current_workspace();
-
-        let tab_panes: Vec<_> = panes
-            .iter()
-            .filter(|p| {
-                p.tab_title == full_name && current_ws.as_ref().is_none_or(|ws| &p.workspace == ws)
-            })
-            .collect();
+        let tab_panes = self.matching_tab_panes(&panes, full_name);
 
         if tab_panes.is_empty() {
             return Ok(());
@@ -336,20 +393,15 @@ impl Multiplexer for WezTermBackend {
     }
 
     fn run_deferred_script(&self, script: &str) -> Result<()> {
-        // Run the script in the background using nohup
-        let bg_script = format!("nohup sh -c '{}' >/dev/null 2>&1 &", script);
-        Cmd::new("sh").args(&["-c", &bg_script]).run()?;
-        Ok(())
+        util::run_detached_sh_c(script)
     }
 
     fn shell_select_window_cmd(&self, full_name: &str) -> Result<String> {
         let panes = self.list_panes()?;
-        let current_ws = self.current_workspace();
-        let target = panes
-            .iter()
-            .find(|p| {
-                p.tab_title == full_name && current_ws.as_ref().is_none_or(|ws| &p.workspace == ws)
-            })
+        let target = self
+            .matching_tab_panes(&panes, full_name)
+            .into_iter()
+            .next()
             .ok_or_else(|| anyhow!("Window '{}' not found", full_name))?;
         Ok(format!(
             "wezterm cli activate-tab --tab-id {} >/dev/null 2>&1",
@@ -359,13 +411,7 @@ impl Multiplexer for WezTermBackend {
 
     fn shell_kill_window_cmd(&self, full_name: &str) -> Result<String> {
         let panes = self.list_panes()?;
-        let current_ws = self.current_workspace();
-        let tab_panes: Vec<_> = panes
-            .iter()
-            .filter(|p| {
-                p.tab_title == full_name && current_ws.as_ref().is_none_or(|ws| &p.workspace == ws)
-            })
-            .collect();
+        let tab_panes = self.matching_tab_panes(&panes, full_name);
 
         if tab_panes.is_empty() {
             return Err(anyhow!("Window '{}' not found", full_name));
@@ -400,14 +446,10 @@ impl Multiplexer for WezTermBackend {
     fn select_window(&self, prefix: &str, name: &str) -> Result<()> {
         let full_name = util::prefixed(prefix, name);
         let panes = self.list_panes()?;
-        let current_ws = self.current_workspace();
-
-        // Find tab by tab_title (filtered by workspace)
-        let target = panes
-            .iter()
-            .find(|p| {
-                p.tab_title == full_name && current_ws.as_ref().is_none_or(|ws| &p.workspace == ws)
-            })
+        let target = self
+            .matching_tab_panes(&panes, &full_name)
+            .into_iter()
+            .next()
             .ok_or_else(|| anyhow!("Window '{}' not found", full_name))?;
 
         self.wezterm_cmd()
@@ -420,16 +462,6 @@ impl Multiplexer for WezTermBackend {
             .run()
             .context("Failed to activate tab")?;
         Ok(())
-    }
-
-    fn window_exists(&self, prefix: &str, name: &str) -> Result<bool> {
-        let full_name = util::prefixed(prefix, name);
-        self.window_exists_by_full_name(&full_name)
-    }
-
-    fn window_exists_by_full_name(&self, full_name: &str) -> Result<bool> {
-        let names = self.get_all_window_names()?;
-        Ok(names.contains(full_name))
     }
 
     fn current_window_name(&self) -> Result<Option<String>> {
@@ -460,68 +492,6 @@ impl Multiplexer for WezTermBackend {
             .collect();
 
         Ok(names)
-    }
-
-    fn get_all_session_names(&self) -> Result<HashSet<String>> {
-        // WezTerm doesn't support session mode - return empty set
-        Ok(HashSet::new())
-    }
-
-    fn filter_active_windows(&self, windows: &[String]) -> Result<Vec<String>> {
-        let all_current = self.get_all_window_names()?;
-
-        Ok(windows
-            .iter()
-            .filter(|w| all_current.contains(*w))
-            .cloned()
-            .collect())
-    }
-
-    fn find_last_window_with_prefix(&self, _prefix: &str) -> Result<Option<String>> {
-        // WezTerm doesn't support tab insertion ordering via CLI
-        // Return None - new tabs will appear at end
-        Ok(None)
-    }
-
-    fn find_last_window_with_base_handle(
-        &self,
-        _prefix: &str,
-        _base_handle: &str,
-    ) -> Result<Option<String>> {
-        // WezTerm doesn't support tab insertion ordering via CLI
-        Ok(None)
-    }
-
-    fn wait_until_windows_closed(&self, full_window_names: &[String]) -> Result<()> {
-        if full_window_names.is_empty() {
-            return Ok(());
-        }
-
-        let targets: HashSet<String> = full_window_names.iter().cloned().collect();
-
-        if targets.len() == 1 {
-            println!("Waiting for window '{}' to close...", full_window_names[0]);
-        } else {
-            println!("Waiting for {} windows to close...", targets.len());
-        }
-
-        loop {
-            if !self.is_running()? {
-                return Ok(());
-            }
-
-            let current_windows = self.get_all_window_names()?;
-
-            let any_exists = targets
-                .iter()
-                .any(|target| current_windows.contains(target));
-
-            if !any_exists {
-                return Ok(());
-            }
-
-            thread::sleep(Duration::from_millis(500));
-        }
     }
 
     fn wait_until_session_closed(&self, _full_session_name: &str) -> Result<()> {
@@ -640,69 +610,21 @@ impl Multiplexer for WezTermBackend {
             .run_and_capture_stdout()
             .ok()?;
 
-        // get-text returns all scrollback; take last N lines
-        let all_lines: Vec<&str> = output.lines().collect();
-        let start = all_lines.len().saturating_sub(lines as usize);
-        Some(all_lines[start..].join("\n"))
+        Some(util::tail_lines(&output, lines))
     }
 
     // === Text I/O ===
 
-    fn send_keys(&self, pane_id: &str, command: &str) -> Result<()> {
-        // WezTerm send-text sends literal text
+    fn send_text_fragment(&self, pane_id: &str, text: &str) -> Result<()> {
         self.wezterm_cmd()
-            .args(&[
-                "cli",
-                "send-text",
-                "--pane-id",
-                pane_id,
-                "--no-paste",
-                command,
-            ])
-            .run()?;
-
-        // Send Enter
-        self.wezterm_cmd()
-            .args(&["cli", "send-text", "--pane-id", pane_id, "--no-paste", "\r"])
-            .run()?;
-
-        Ok(())
+            .args(&["cli", "send-text", "--pane-id", pane_id, "--no-paste", text])
+            .run()
+            .context("Failed to send text to pane")
+            .map(|_| ())
     }
 
-    fn send_keys_to_agent(&self, pane_id: &str, command: &str, agent: Option<&str>) -> Result<()> {
-        if agent::resolve_profile(agent).needs_bang_delay() && command.starts_with('!') {
-            // Send ! first
-            self.wezterm_cmd()
-                .args(&["cli", "send-text", "--pane-id", pane_id, "--no-paste", "!"])
-                .run()
-                .context("Failed to send ! to pane")?;
-
-            // Small delay to let Claude register the !
-            thread::sleep(Duration::from_millis(50));
-
-            // Send the rest of the command (without the !)
-            self.wezterm_cmd()
-                .args(&[
-                    "cli",
-                    "send-text",
-                    "--pane-id",
-                    pane_id,
-                    "--no-paste",
-                    &command[1..],
-                ])
-                .run()
-                .context("Failed to send keys to pane")?;
-
-            // Send Enter
-            self.wezterm_cmd()
-                .args(&["cli", "send-text", "--pane-id", pane_id, "--no-paste", "\r"])
-                .run()
-                .context("Failed to send Enter key to pane")?;
-
-            Ok(())
-        } else {
-            self.send_keys(pane_id, command)
-        }
+    fn send_enter(&self, pane_id: &str) -> Result<()> {
+        self.send_text_fragment(pane_id, "\r")
     }
 
     fn send_key(&self, pane_id: &str, key: &str) -> Result<()> {
@@ -713,33 +635,13 @@ impl Multiplexer for WezTermBackend {
         Ok(())
     }
 
-    fn paste_multiline(&self, pane_id: &str, content: &str) -> Result<()> {
+    fn paste_text(&self, pane_id: &str, content: &str) -> Result<()> {
         // Without --no-paste, WezTerm uses bracketed paste
         self.wezterm_cmd()
             .args(&["cli", "send-text", "--pane-id", pane_id, content])
             .run()?;
 
-        // Small delay to let the application process the bracketed paste before sending Enter
-        thread::sleep(Duration::from_millis(100));
-
-        // Send Enter to submit
-        self.wezterm_cmd()
-            .args(&["cli", "send-text", "--pane-id", pane_id, "--no-paste", "\r"])
-            .run()?;
-
         Ok(())
-    }
-
-    // === Shell ===
-
-    fn get_default_shell(&self) -> Result<String> {
-        // WezTerm doesn't have a config query CLI
-        // Use $SHELL or fall back to /bin/bash
-        std::env::var("SHELL").or_else(|_| Ok("/bin/bash".to_string()))
-    }
-
-    fn create_handshake(&self) -> Result<Box<dyn PaneHandshake>> {
-        Ok(Box::new(UnixPipeHandshake::new()?))
     }
 
     // === Status ===
@@ -773,9 +675,17 @@ impl Multiplexer for WezTermBackend {
 
     fn instance_id(&self) -> String {
         // Use the unix socket path as instance ID so all workspaces on the same
-        // WezTerm server share one instance — matching tmux behavior where all
-        // sessions on the same server are visible in the dashboard.
+        // WezTerm server share one instance, matching tmux server scope.
         std::env::var("WEZTERM_UNIX_SOCKET").unwrap_or_else(|_| "default".to_string())
+    }
+
+    fn resolve_instance_id(&self) -> Result<String> {
+        std::env::var("WEZTERM_UNIX_SOCKET")
+            .ok()
+            .filter(|instance| !instance.trim().is_empty())
+            .ok_or_else(|| {
+                anyhow!("WEZTERM_UNIX_SOCKET is required to resolve the WezTerm instance")
+            })
     }
 
     fn active_pane_id(&self) -> Option<String> {
@@ -795,65 +705,7 @@ impl Multiplexer for WezTermBackend {
         let pane = panes.into_iter().find(|p| p.pane_id == pane_id_num);
 
         match pane {
-            Some(p) => {
-                // WezTerm doesn't expose PID or current command via CLI list.
-                // We extract both from the TTY using ps.
-                // TODO: Consider using sysinfo crate instead of shelling out to ps.
-                // This would be faster (no subprocess) and more portable (ps flags
-                // differ between BSD/Linux).
-                let tty_name = p.tty_name.as_ref().map(|t| t.trim_start_matches("/dev/"));
-
-                // Get foreground process PID (process with '+' in STAT)
-                // This matches what we store in state files (the agent PID, not shell PID)
-                let pid = tty_name
-                    .and_then(|tty| {
-                        Cmd::new("sh")
-                            .args(&[
-                                "-c",
-                                &format!(
-                                    "ps -t {} -o pid=,stat= | grep '+' | head -1 | awk '{{print $1}}'",
-                                    tty
-                                ),
-                            ])
-                            .run_and_capture_stdout()
-                            .ok()
-                    })
-                    .and_then(|output| output.trim().parse::<u32>().ok());
-
-                // Get foreground command (process with '+' in STAT indicates foreground)
-                // This is the actual running command (e.g., "claude", "vim", "zsh")
-                let current_command = tty_name
-                    .and_then(|tty| {
-                        // Find the foreground process group and get its command
-                        // ps -t <tty> -o stat=,comm= shows STAT and COMMAND
-                        // Foreground processes have '+' in STAT (e.g., "S+", "R+")
-                        Cmd::new("sh")
-                            .args(&[
-                                "-c",
-                                &format!(
-                                    "ps -t {} -o stat=,comm= | grep '+' | head -1 | awk '{{print $2}}'",
-                                    tty
-                                ),
-                            ])
-                            .run_and_capture_stdout()
-                            .ok()
-                    })
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-
-                Ok(Some(LivePaneInfo {
-                    pid,
-                    current_command,
-                    working_dir: p.cwd_path(),
-                    title: if p.title.is_empty() {
-                        None
-                    } else {
-                        Some(p.title.clone())
-                    },
-                    session: Some(p.workspace.clone()),
-                    window: Some(p.tab_title.clone()),
-                }))
-            }
+            Some(p) => Ok(Some(self.live_pane_snapshot(&p).into_pair().1)),
             None => Ok(None),
         }
     }
@@ -866,67 +718,12 @@ impl Multiplexer for WezTermBackend {
         Ok(names)
     }
 
-    fn get_all_live_pane_info(&self) -> Result<std::collections::HashMap<String, LivePaneInfo>> {
-        use std::collections::HashMap;
-
-        let mut result = HashMap::new();
-
-        for p in self.list_panes()? {
-            let pane_id = p.pane_id.to_string();
-
-            // WezTerm doesn't expose PID or current command via CLI list.
-            // We extract both from the TTY using ps.
-            let tty_name = p.tty_name.as_ref().map(|t| t.trim_start_matches("/dev/"));
-
-            let pid = tty_name
-                .and_then(|tty| {
-                    Cmd::new("sh")
-                        .args(&[
-                            "-c",
-                            &format!(
-                                "ps -t {} -o pid=,stat= | grep '+' | head -1 | awk '{{print $1}}'",
-                                tty
-                            ),
-                        ])
-                        .run_and_capture_stdout()
-                        .ok()
-                })
-                .and_then(|output| output.trim().parse::<u32>().ok());
-
-            let current_command = tty_name
-                .and_then(|tty| {
-                    Cmd::new("sh")
-                        .args(&[
-                            "-c",
-                            &format!(
-                                "ps -t {} -o stat=,comm= | grep '+' | head -1 | awk '{{print $2}}'",
-                                tty
-                            ),
-                        ])
-                        .run_and_capture_stdout()
-                        .ok()
-                })
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-
-            result.insert(
-                pane_id,
-                LivePaneInfo {
-                    pid,
-                    current_command,
-                    working_dir: p.cwd_path(),
-                    title: if p.title.is_empty() {
-                        None
-                    } else {
-                        Some(p.title.clone())
-                    },
-                    session: Some(p.workspace.clone()),
-                    window: Some(p.tab_title.clone()),
-                },
-            );
-        }
-
-        Ok(result)
+    fn get_all_live_pane_info(&self) -> Result<HashMap<String, LivePaneInfo>> {
+        Ok(util::live_pane_map(
+            self.list_panes()?
+                .iter()
+                .map(|p| self.live_pane_snapshot(p)),
+        ))
     }
 
     fn split_pane(

@@ -258,6 +258,28 @@ fn is_whitespace_literal(info: &TokenInfo) -> bool {
     }
 }
 
+fn render_common_token(
+    info: &TokenInfo,
+    ctx: &RowContext,
+    user_style: &mut Style,
+    spans: &mut Vec<Span<'static>>,
+    used_width: &mut usize,
+) -> bool {
+    match &info.token {
+        Token::Literal(s) => {
+            spans.push(styled_span(s.clone(), Style::default(), *user_style, ctx));
+            *used_width += info.natural_width;
+            false
+        }
+        Token::Fill => false,
+        Token::Style(directive) => {
+            *user_style = apply_tmux_directives(*user_style, directive, Style::default());
+            false
+        }
+        Token::Field(_) => true,
+    }
+}
+
 fn render_with_layout(
     ctx: &RowContext,
     left: &[TokenInfo],
@@ -275,43 +297,36 @@ fn render_with_layout(
 
     // Render left segment
     for info in left {
-        match &info.token {
-            Token::Literal(s) => {
-                spans.push(styled_span(s.clone(), Style::default(), user_style, ctx));
-                used_width += info.natural_width;
-            }
-            Token::Fill => {}
-            Token::Style(directive) => {
-                user_style = apply_tmux_directives(user_style, directive, Style::default());
-            }
-            Token::Field(id) => {
-                if info.is_flex && !first_flex_assigned {
-                    // First flex token: truncate if natural exceeds slack, otherwise
-                    // render at natural width and emit the leftover as a fill-space
-                    // span between left and right segments (handled after the loop).
-                    let allocated = available;
-                    let target_width = info.natural_width.min(allocated);
-                    let rendered_width =
-                        render_field(&mut spans, ctx, *id, target_width, allocated, user_style);
-                    used_width += rendered_width;
-                    if rendered_width < allocated {
-                        slack = allocated - rendered_width;
-                    }
-
-                    first_flex_assigned = true;
-                    available = 0;
-                } else {
-                    // Non-flex or subsequent flex: render at natural width
-                    let max_w = width.saturating_sub(used_width);
-                    used_width += render_field(
-                        &mut spans,
-                        ctx,
-                        *id,
-                        info.natural_width.min(max_w),
-                        max_w,
-                        user_style,
-                    );
+        if render_common_token(info, ctx, &mut user_style, &mut spans, &mut used_width) {
+            let Token::Field(id) = info.token else {
+                continue;
+            };
+            if info.is_flex && !first_flex_assigned {
+                // First flex token: truncate if natural exceeds slack, otherwise
+                // render at natural width and emit the leftover as a fill-space
+                // span between left and right segments (handled after the loop).
+                let allocated = available;
+                let target_width = info.natural_width.min(allocated);
+                let rendered_width =
+                    render_field(&mut spans, ctx, id, target_width, allocated, user_style);
+                used_width += rendered_width;
+                if rendered_width < allocated {
+                    slack = allocated - rendered_width;
                 }
+
+                first_flex_assigned = true;
+                available = 0;
+            } else {
+                // Non-flex or subsequent flex: render at natural width
+                let max_w = width.saturating_sub(used_width);
+                used_width += render_field(
+                    &mut spans,
+                    ctx,
+                    id,
+                    info.natural_width.min(max_w),
+                    max_w,
+                    user_style,
+                );
             }
         }
     }
@@ -336,26 +351,19 @@ fn render_with_layout(
 
     // Render right segment
     for info in right {
-        match &info.token {
-            Token::Literal(s) => {
-                spans.push(styled_span(s.clone(), Style::default(), user_style, ctx));
-                used_width += info.natural_width;
-            }
-            Token::Fill => {}
-            Token::Style(directive) => {
-                user_style = apply_tmux_directives(user_style, directive, Style::default());
-            }
-            Token::Field(id) => {
-                let max_w = width.saturating_sub(used_width);
-                used_width += render_field(
-                    &mut spans,
-                    ctx,
-                    *id,
-                    info.natural_width.min(max_w),
-                    max_w,
-                    user_style,
-                );
-            }
+        if render_common_token(info, ctx, &mut user_style, &mut spans, &mut used_width) {
+            let Token::Field(id) = info.token else {
+                continue;
+            };
+            let max_w = width.saturating_sub(used_width);
+            used_width += render_field(
+                &mut spans,
+                ctx,
+                id,
+                info.natural_width.min(max_w),
+                max_w,
+                user_style,
+            );
         }
     }
 
@@ -500,7 +508,7 @@ mod tests {
     use super::super::parser::{Token, TokenId};
     use super::*;
     use crate::git::GitStatus;
-    use crate::github::{CheckState, PrSummary};
+    use crate::github::{CheckState, CheckSummary, PrSummary};
     use crate::multiplexer::AgentPane;
     use crate::ui::theme::ThemePalette;
     use std::path::PathBuf;
@@ -519,6 +527,7 @@ mod tests {
             window_name: format!("wm-{}", name),
             pane_id: "%1".to_string(),
             window_id: "@1".to_string(),
+            window_index: None,
             path: PathBuf::from(format!("/tmp/{}", name)),
             pane_title: None,
             status: None,
@@ -528,6 +537,10 @@ mod tests {
             agent_command: None,
             agent_kind: None,
         }
+    }
+
+    fn tokens(template: &str) -> Vec<Token> {
+        super::super::parser::parse_line(template).expect("test template should parse")
     }
 
     fn make_context(agent: &AgentPane) -> RowContext<'_> {
@@ -543,6 +556,7 @@ mod tests {
             pane_title: None,
             git_status: None,
             pr_summary: None,
+            check_summary: None,
             is_stale: false,
             is_active: false,
             is_selected: false,
@@ -559,15 +573,7 @@ mod tests {
     fn render_line_with_fill() {
         let agent = test_agent("foo");
         let ctx = make_context(&agent);
-        let tokens = vec![
-            Token::Field(TokenId::Primary),
-            Token::Literal(" ".to_string()),
-            Token::Fill,
-            Token::Literal(" ".to_string()),
-            Token::Field(TokenId::Elapsed),
-        ];
-        let spans = render_line(&ctx, &tokens, 20);
-        let text: String = spans.iter().map(|s| s.content.clone()).collect();
+        let text = render_text(&ctx, &tokens("{primary} {fill} {elapsed}"), 20);
         // primary = "feature-auth" (12 cols), elapsed = "5:23" (4 cols), 2 spaces, fill = 2
         // left gets 20 - 4 - 2 = 14; primary is 12 so padded by 2
         assert!(text.contains("feature-auth"));
@@ -578,13 +584,7 @@ mod tests {
     fn render_line_narrow_truncates_flex() {
         let agent = test_agent("foo");
         let ctx = make_context(&agent);
-        let tokens = vec![
-            Token::Field(TokenId::Primary),
-            Token::Fill,
-            Token::Field(TokenId::Elapsed),
-        ];
-        let spans = render_line(&ctx, &tokens, 10);
-        let text: String = spans.iter().map(|s| s.content.clone()).collect();
+        let text = render_text(&ctx, &tokens("{primary}{fill}{elapsed}"), 10);
         // elapsed = 4, available = 10 - 4 = 6, primary truncated to ~5 + ellipsis
         assert!(text.contains("5:23"));
         assert!(text.contains('…'));
@@ -594,17 +594,9 @@ mod tests {
     fn render_line_drops_right_token_when_narrow() {
         let agent = test_agent("foo");
         let ctx = make_context(&agent);
-        let tokens = vec![
-            Token::Field(TokenId::Primary),
-            Token::Literal(" ".to_string()),
-            Token::Fill,
-            Token::Literal(" ".to_string()),
-            Token::Field(TokenId::Elapsed),
-        ];
         // Width of 4: right (5) + left fixed (1) > 4, so elapsed is dropped,
         // then primary is truncated to fit.
-        let spans = render_line(&ctx, &tokens, 4);
-        let text: String = spans.iter().map(|s| s.content.clone()).collect();
+        let text = render_text(&ctx, &tokens("{primary} {fill} {elapsed}"), 4);
         // Elapsed should be dropped, primary truncated
         assert!(!text.contains("5:23"));
         assert!(text.contains('…'));
@@ -630,27 +622,13 @@ mod tests {
     }
 
     fn make_git_context<'a>(agent: &'a AgentPane, status: &'a GitStatus) -> RowContext<'a> {
-        RowContext {
-            agent,
-            primary: String::new(),
-            secondary: String::new(),
-            pane_suffix: String::new(),
-            elapsed: String::new(),
-            status_icon_spans: vec![],
-            status_color: ratatui::style::Color::Reset,
-            pane_title: None,
-            git_status: Some(status),
-            pr_summary: None,
-            is_stale: false,
-            is_active: false,
-            is_selected: false,
-            palette: test_palette(),
-            agent_icon: String::new(),
-            agent_icon_color: None,
-            agent_label: String::new(),
-            idx: 0,
-            spinner_frame: 0,
-        }
+        let mut ctx = make_context(agent);
+        ctx.primary.clear();
+        ctx.secondary.clear();
+        ctx.elapsed.clear();
+        ctx.status_icon_spans.clear();
+        ctx.git_status = Some(status);
+        ctx
     }
 
     fn render_text(ctx: &RowContext, tokens: &[Token], width: usize) -> String {
@@ -687,9 +665,31 @@ mod tests {
         }
     }
 
-    fn make_pr_context<'a>(agent: &'a AgentPane, pr: &'a PrSummary) -> RowContext<'a> {
+    fn test_checks() -> CheckSummary {
+        CheckSummary {
+            state: CheckState::Failure {
+                passed: 2,
+                total: 3,
+            },
+            meta: None,
+        }
+    }
+
+    fn successful_checks() -> CheckSummary {
+        CheckSummary {
+            state: CheckState::Success,
+            meta: None,
+        }
+    }
+
+    fn make_pr_context<'a>(
+        agent: &'a AgentPane,
+        pr: &'a PrSummary,
+        checks: &'a CheckSummary,
+    ) -> RowContext<'a> {
         let mut ctx = make_context(agent);
         ctx.pr_summary = Some(pr);
+        ctx.check_summary = Some(checks);
         ctx
     }
 
@@ -697,16 +697,57 @@ mod tests {
     fn pr_checks_renders_as_single_composite_token() {
         let agent = test_agent("pr");
         let pr = test_pr();
-        let ctx = make_pr_context(&agent, &pr);
+        let checks = test_checks();
+        let ctx = make_pr_context(&agent, &pr, &checks);
         let text = render_text(&ctx, &[Token::Field(TokenId::PrChecks)], 20);
         assert!(!text.trim().is_empty(), "{text:?}");
+    }
+
+    #[test]
+    fn pr_checks_render_without_pr_identity() {
+        let agent = test_agent("branch");
+        let checks = test_checks();
+        let mut ctx = make_context(&agent);
+        ctx.check_summary = Some(&checks);
+
+        let text = render_text(&ctx, &tokens("{pr_number} {pr_checks}"), 20);
+
+        assert!(ctx.pr_summary.is_none());
+        assert!(text.contains("2/3"), "{text:?}");
+    }
+
+    #[test]
+    fn main_branch_only_renders_failed_checks() {
+        let agent = test_agent("main");
+        let status = GitStatus {
+            branch: Some("main".to_string()),
+            ..Default::default()
+        };
+        let success = successful_checks();
+        let failure = test_checks();
+        let mut ctx = make_git_context(&agent, &status);
+
+        ctx.check_summary = Some(&success);
+        assert!(
+            render_text(&ctx, &tokens("{pr_checks}"), 20)
+                .trim()
+                .is_empty(),
+            "successful main checks should be hidden"
+        );
+
+        ctx.check_summary = Some(&failure);
+        assert!(
+            render_text(&ctx, &tokens("{pr_checks}"), 20).contains("2/3"),
+            "failed main checks should be visible"
+        );
     }
 
     #[test]
     fn pr_checks_self_fits_when_narrow() {
         let agent = test_agent("pr");
         let pr = test_pr();
-        let ctx = make_pr_context(&agent, &pr);
+        let checks = test_checks();
+        let ctx = make_pr_context(&agent, &pr, &checks);
         let wide = render_text(&ctx, &[Token::Field(TokenId::PrChecks)], 20);
         let narrow = render_text(&ctx, &[Token::Field(TokenId::PrChecks)], 1);
         assert!(wide.contains("2/3"), "{wide:?}");
@@ -718,14 +759,7 @@ mod tests {
     fn empty_pr_tokens_collapse_joiner_space() {
         let agent = test_agent("pr");
         let ctx = make_context(&agent);
-        let tokens = vec![
-            Token::Field(TokenId::Primary),
-            Token::Literal(" ".to_string()),
-            Token::Field(TokenId::PrNumber),
-            Token::Literal(" ".to_string()),
-            Token::Field(TokenId::PrChecks),
-        ];
-        let text = render_text(&ctx, &tokens, 30);
+        let text = render_text(&ctx, &tokens("{primary} {pr_number} {pr_checks}"), 30);
         assert_eq!(text.trim_end(), "feature-auth");
     }
 
@@ -741,12 +775,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = make_git_context(&agent, &status);
-        let tokens = vec![
-            Token::Field(TokenId::GitCommitted),
-            Token::Literal(" ".to_string()),
-            Token::Field(TokenId::GitUncommitted),
-        ];
-        let text = render_text(&ctx, &tokens, 40);
+        let text = render_text(&ctx, &tokens("{git_committed} {git_uncommitted}"), 40);
         assert!(text.contains("+10 -5"), "missing committed: {:?}", text);
         assert!(text.contains("+3 -1"), "missing uncommitted: {:?}", text);
     }
@@ -762,12 +791,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = make_git_context(&agent, &status);
-        let tokens = vec![
-            Token::Field(TokenId::GitCommitted),
-            Token::Literal(" ".to_string()),
-            Token::Field(TokenId::GitUncommitted),
-        ];
-        let text = render_text(&ctx, &tokens, 40);
+        let text = render_text(&ctx, &tokens("{git_committed} {git_uncommitted}"), 40);
         // Should not start with a leading space from the dropped committed token
         assert!(
             !text.starts_with("  "),
@@ -787,11 +811,7 @@ mod tests {
         };
         let ctx = make_git_context(&agent, &status);
         // Natural: "+1278 -400" = 10 cols. Width 7 should fit "+1278" (5 cols) variant.
-        let tokens = vec![Token::Field(TokenId::GitCommitted)];
-        let text: String = render_line(&ctx, &tokens, 7)
-            .iter()
-            .map(|s| s.content.clone())
-            .collect();
+        let text = render_text(&ctx, &tokens("{git_committed}"), 7);
         assert!(text.contains("+1278"), "missing +1278: {:?}", text);
         assert!(!text.contains("-400"), "should drop -400: {:?}", text);
     }
@@ -807,9 +827,7 @@ mod tests {
         };
         let ctx = make_git_context(&agent, &status);
         // Width 1: only icon (1 col) fits.
-        let tokens = vec![Token::Field(TokenId::GitUncommitted)];
-        let spans = render_line(&ctx, &tokens, 1);
-        let text: String = spans.iter().map(|s| s.content.clone()).collect();
+        let text = render_text(&ctx, &tokens("{git_uncommitted}"), 1);
         assert!(!text.contains('+'), "should drop numbers: {:?}", text);
         assert!(!text.contains('-'), "should drop numbers: {:?}", text);
     }
@@ -823,8 +841,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = make_git_context(&agent, &status);
-        let tokens = vec![Token::Fill, Token::Field(TokenId::GitCommitted)];
-        let text = render_text(&ctx, &tokens, 40);
+        let text = render_text(&ctx, &tokens("{fill}{git_committed}"), 40);
         assert!(text.contains("+10 -5"), "missing committed: {:?}", text);
     }
 
@@ -844,19 +861,8 @@ mod tests {
     fn trailing_style_after_right_field_does_not_change_drop_behavior() {
         let agent = test_agent("foo");
         let ctx = make_context(&agent);
-        let plain = vec![
-            Token::Field(TokenId::Primary),
-            Token::Fill,
-            Token::Field(TokenId::Elapsed),
-        ];
-        let styled = vec![
-            Token::Field(TokenId::Primary),
-            Token::Fill,
-            Token::Field(TokenId::Elapsed),
-            Token::Style("default".to_string()),
-        ];
-        let plain_text = render_text(&ctx, &plain, 3);
-        let styled_text = render_text(&ctx, &styled, 3);
+        let plain_text = render_text(&ctx, &tokens("{primary}{fill}{elapsed}"), 3);
+        let styled_text = render_text(&ctx, &tokens("{primary}{fill}{elapsed}#[default]"), 3);
         assert_eq!(plain_text, styled_text);
     }
 
@@ -866,26 +872,12 @@ mod tests {
         let ctx = make_context(&agent);
         // Same template with and without a style wrap should render identical
         // visible text at the same width.
-        let plain = vec![
-            Token::Field(TokenId::Primary),
-            Token::Fill,
-            Token::Field(TokenId::Elapsed),
-        ];
-        let styled = vec![
-            Token::Style("fg=red".to_string()),
-            Token::Field(TokenId::Primary),
-            Token::Style("default".to_string()),
-            Token::Fill,
-            Token::Field(TokenId::Elapsed),
-        ];
-        let plain_text: String = render_line(&ctx, &plain, 30)
-            .iter()
-            .map(|s| s.content.clone())
-            .collect();
-        let styled_text: String = render_line(&ctx, &styled, 30)
-            .iter()
-            .map(|s| s.content.clone())
-            .collect();
+        let plain_text = render_text(&ctx, &tokens("{primary}{fill}{elapsed}"), 30);
+        let styled_text = render_text(
+            &ctx,
+            &tokens("#[fg=red]{primary}#[default]{fill}{elapsed}"),
+            30,
+        );
         assert_eq!(plain_text, styled_text);
     }
 
@@ -894,12 +886,7 @@ mod tests {
         use ratatui::style::Color;
         let agent = test_agent("foo");
         let ctx = make_context(&agent);
-        let tokens = vec![
-            Token::Style("fg=red".to_string()),
-            Token::Field(TokenId::Primary),
-            Token::Style("default".to_string()),
-        ];
-        let spans = render_line(&ctx, &tokens, 20);
+        let spans = render_line(&ctx, &tokens("#[fg=red]{primary}#[default]"), 20);
         let primary_span = spans
             .iter()
             .find(|s| s.content.contains("feature-auth"))
@@ -914,13 +901,7 @@ mod tests {
         let ctx = make_context(&agent);
         // "x" should be red, "y" should fall back to no-overlay (literals are
         // emitted with Style::default() by default).
-        let tokens = vec![
-            Token::Style("fg=red".to_string()),
-            Token::Literal("x".to_string()),
-            Token::Style("default".to_string()),
-            Token::Literal("y".to_string()),
-        ];
-        let spans = render_line(&ctx, &tokens, 10);
+        let spans = render_line(&ctx, &tokens("#[fg=red]x#[default]y"), 10);
         let x = spans.iter().find(|s| s.content == "x").unwrap();
         let y = spans.iter().find(|s| s.content == "y").unwrap();
         assert_eq!(x.style.fg, Some(Color::Red));
@@ -932,13 +913,8 @@ mod tests {
         let agent = test_agent("foo");
         let mut ctx = make_context(&agent);
         ctx.is_stale = true;
-        let plain_tokens = vec![Token::Field(TokenId::Primary)];
-        let styled_tokens = vec![
-            Token::Style("fg=red,bold".to_string()),
-            Token::Field(TokenId::Primary),
-        ];
-        let plain = render_line(&ctx, &plain_tokens, 20);
-        let styled = render_line(&ctx, &styled_tokens, 20);
+        let plain = render_line(&ctx, &tokens("{primary}"), 20);
+        let styled = render_line(&ctx, &tokens("#[fg=red,bold]{primary}"), 20);
         let plain_primary = plain
             .iter()
             .find(|s| s.content.contains("feature-auth"))
@@ -958,8 +934,7 @@ mod tests {
         // template through the parser to exercise the real flow.
         use super::super::parser::parse_line;
         let tokens = parse_line("#[fg=red x").unwrap();
-        let spans = render_line(&ctx, &tokens, 20);
-        let text: String = spans.iter().map(|s| s.content.clone()).collect();
+        let text = render_text(&ctx, &tokens, 20);
         assert!(text.contains("#[fg=red x"));
     }
 
@@ -967,14 +942,11 @@ mod tests {
     fn rendered_width_matches_requested_width_with_styles() {
         let agent = test_agent("foo");
         let ctx = make_context(&agent);
-        let tokens = vec![
-            Token::Style("fg=red".to_string()),
-            Token::Field(TokenId::Primary),
-            Token::Style("default".to_string()),
-            Token::Fill,
-            Token::Field(TokenId::Elapsed),
-        ];
-        let spans = render_line(&ctx, &tokens, 25);
+        let spans = render_line(
+            &ctx,
+            &tokens("#[fg=red]{primary}#[default]{fill}{elapsed}"),
+            25,
+        );
         let total_width: usize = spans.iter().map(|s| display_width(&s.content)).sum();
         assert_eq!(total_width, 25);
     }
@@ -984,13 +956,8 @@ mod tests {
         let agent = test_agent("foo");
         let mut ctx = make_context(&agent);
         ctx.status_icon_spans = vec![("✓".to_string(), Style::default())];
-        let tokens = vec![
-            Token::Field(TokenId::StatusIcon),
-            Token::Literal(" ".to_string()),
-            Token::Field(TokenId::Primary),
-        ];
         let options = RenderOptions::default().with_field_min_width(TokenId::StatusIcon, 2);
-        let text = render_text_with_options(&ctx, &tokens, 20, &options);
+        let text = render_text_with_options(&ctx, &tokens("{status_icon} {primary}"), 20, &options);
         assert!(text.starts_with("✓  feature-auth"), "{text:?}");
     }
 
@@ -999,12 +966,7 @@ mod tests {
         let agent = test_agent("foo");
         let mut ctx = make_context(&agent);
         ctx.status_icon_spans = vec![("✓".to_string(), Style::default())];
-        let tokens = vec![
-            Token::Field(TokenId::StatusIcon),
-            Token::Literal(" ".to_string()),
-            Token::Field(TokenId::Primary),
-        ];
-        let text = render_text(&ctx, &tokens, 20);
+        let text = render_text(&ctx, &tokens("{status_icon} {primary}"), 20);
         assert!(text.starts_with("✓ feature-auth"), "{text:?}");
     }
 
@@ -1013,13 +975,8 @@ mod tests {
         let agent = test_agent("foo");
         let mut ctx = make_context(&agent);
         ctx.agent_label = "CC".to_string();
-        let tokens = vec![
-            Token::Field(TokenId::AgentLabel),
-            Token::Literal(":".to_string()),
-            Token::Field(TokenId::Elapsed),
-        ];
         let options = RenderOptions::default().with_field_min_width(TokenId::AgentLabel, 5);
-        let text = render_text_with_options(&ctx, &tokens, 20, &options);
+        let text = render_text_with_options(&ctx, &tokens("{agent_label}:{elapsed}"), 20, &options);
         assert!(text.starts_with("CC   :5:23"), "{text:?}");
     }
 
@@ -1027,13 +984,8 @@ mod tests {
     fn field_min_width_pads_flex_fields() {
         let agent = test_agent("foo");
         let ctx = make_context(&agent);
-        let tokens = vec![
-            Token::Field(TokenId::Primary),
-            Token::Literal(":".to_string()),
-            Token::Field(TokenId::Elapsed),
-        ];
         let options = RenderOptions::default().with_field_min_width(TokenId::Primary, 15);
-        let text = render_text_with_options(&ctx, &tokens, 20, &options);
+        let text = render_text_with_options(&ctx, &tokens("{primary}:{elapsed}"), 20, &options);
         assert!(text.starts_with("feature-auth   :5:23"), "{text:?}");
     }
 
@@ -1042,9 +994,8 @@ mod tests {
         let agent = test_agent("foo");
         let mut ctx = make_context(&agent);
         ctx.status_icon_spans = vec![("✓".to_string(), Style::default())];
-        let tokens = vec![Token::Field(TokenId::StatusIcon)];
         let options = RenderOptions::default().with_field_min_width(TokenId::StatusIcon, 2);
-        let text = render_text_with_options(&ctx, &tokens, 1, &options);
+        let text = render_text_with_options(&ctx, &tokens("{status_icon}"), 1, &options);
         assert_eq!(display_width(&text), 1, "{text:?}");
     }
 
@@ -1053,13 +1004,7 @@ mod tests {
         use ratatui::style::Color;
         let agent = test_agent("foo");
         let ctx = make_context(&agent);
-        let tokens = vec![
-            Token::Style("bg=blue".to_string()),
-            Token::Field(TokenId::Primary),
-            Token::Fill,
-            Token::Field(TokenId::Elapsed),
-        ];
-        let spans = render_line(&ctx, &tokens, 30);
+        let spans = render_line(&ctx, &tokens("#[bg=blue]{primary}{fill}{elapsed}"), 30);
         // Find the slack span (whitespace between primary and elapsed).
         let pad = spans
             .iter()
@@ -1073,15 +1018,11 @@ mod tests {
         let agent = test_agent("foo");
         let mut ctx = make_context(&agent);
         ctx.pane_suffix.clear();
-        let tokens = vec![
-            Token::Field(TokenId::Primary),
-            Token::Field(TokenId::PaneSuffix),
-            Token::Style("fg=red".to_string()),
-            Token::Literal(" ".to_string()),
-            Token::Field(TokenId::Elapsed),
-        ];
-        let spans = render_line(&ctx, &tokens, 30);
-        let text: String = spans.iter().map(|s| s.content.clone()).collect();
+        let text = render_text(
+            &ctx,
+            &tokens("{primary}{pane_suffix}#[fg=red] {elapsed}"),
+            30,
+        );
         // No double space between primary and elapsed when pane_suffix is
         // empty: the whitespace literal sandwiched after the style token is
         // dropped.

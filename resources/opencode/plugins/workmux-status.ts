@@ -3,19 +3,43 @@ import type { Plugin } from '@opencode-ai/plugin';
 export const WorkmuxStatusPlugin: Plugin = async ({ $ }) => {
   // OpenCode can emit repeated `session.status busy` events for a single turn,
   // and can even emit a stale trailing `busy` after `idle` at the end. Track
-  // per-session status so workmux only sees real transitions.
-  const lastStatusBySession = new Map<string, string>();
+  // every parent and child session so one idle session cannot mark the whole
+  // pane done while another session is still working.
+  const statusBySession = new Map<string, string>();
   const acceptBusyBySession = new Map<string, boolean>();
+  const deletedSessions = new Set<string>();
+  let reportedStatus: string | undefined;
+
+  async function reportAggregateStatus() {
+    const statuses = [...statusBySession.values()];
+    let status = 'done';
+
+    if (statuses.includes('waiting')) {
+      status = 'waiting';
+    } else if (statuses.includes('working')) {
+      status = 'working';
+    }
+
+    if (reportedStatus === status) {
+      return;
+    }
+
+    reportedStatus = status;
+    await $`workmux set-window-status ${status}`.quiet();
+  }
 
   async function setStatus(
     sessionID: string | undefined,
     status: string,
   ) {
-    if (!sessionID) {
+    if (!sessionID || deletedSessions.has(sessionID)) {
       return;
     }
 
-    const previous = lastStatusBySession.get(sessionID);
+    const previous = statusBySession.get(sessionID);
+    if (status === 'done' && previous === undefined) {
+      return;
+    }
     // Ignore the final stale `busy` OpenCode sometimes emits after a session is
     // already done. The next user message re-arms `working` for the new turn.
     if (status === 'working' && acceptBusyBySession.get(sessionID) === false) {
@@ -25,14 +49,14 @@ export const WorkmuxStatusPlugin: Plugin = async ({ $ }) => {
       return;
     }
 
-    lastStatusBySession.set(sessionID, status);
+    statusBySession.set(sessionID, status);
     if (status === 'done') {
       acceptBusyBySession.set(sessionID, false);
     } else {
       acceptBusyBySession.set(sessionID, true);
     }
 
-    await $`workmux set-window-status ${status}`.quiet();
+    await reportAggregateStatus();
   }
 
   return {
@@ -61,6 +85,15 @@ export const WorkmuxStatusPlugin: Plugin = async ({ $ }) => {
         case 'session.idle':
           await setStatus(event.properties.sessionID, 'done');
           break;
+        case 'session.deleted': {
+          const sessionID = event.properties.info.id;
+          deletedSessions.add(sessionID);
+          acceptBusyBySession.delete(sessionID);
+          if (statusBySession.delete(sessionID)) {
+            await reportAggregateStatus();
+          }
+          break;
+        }
       }
     },
   };

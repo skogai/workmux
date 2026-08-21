@@ -4,7 +4,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, List, ListItem, Padding, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, Padding, Paragraph, Wrap};
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 use unicode_width::UnicodeWidthChar;
@@ -14,7 +14,7 @@ use crate::multiplexer::{AgentPane, AgentStatus};
 use crate::tmux_style;
 use crate::ui::theme::ThemePalette;
 
-use super::app::{SidebarApp, SidebarLayoutMode};
+use super::app::{SidebarApp, SidebarFilterMode, SidebarLayoutMode};
 use super::template::TokenId;
 use super::template::context::RowContext;
 use super::template::layout::{
@@ -47,20 +47,121 @@ fn compute_pane_suffixes(agents: &[AgentPane]) -> Vec<String> {
         .collect()
 }
 
-/// Format PR check status for sidebar display, fitting within `available_width`.
-pub(crate) fn format_sidebar_pr_status(
-    pr: Option<&crate::github::PrSummary>,
+fn stale_color(palette: &ThemePalette, is_stale: bool, color: Color) -> Color {
+    if is_stale { palette.dimmed } else { color }
+}
+
+type StyledFragment = (String, Style);
+
+struct GitDiffColors {
+    success: Color,
+    danger: Color,
+    accent: Color,
+}
+
+fn git_diff_colors(palette: &ThemePalette, is_stale: bool) -> GitDiffColors {
+    GitDiffColors {
+        success: stale_color(palette, is_stale, palette.success),
+        danger: stale_color(palette, is_stale, palette.danger),
+        accent: stale_color(palette, is_stale, palette.accent),
+    }
+}
+
+fn added_removed_fragments(
+    added_count: usize,
+    removed_count: usize,
+    added_style: Style,
+    removed_style: Style,
+) -> (Option<StyledFragment>, Option<StyledFragment>) {
+    let added = (added_count > 0).then(|| (format!("+{}", added_count), added_style));
+    let removed = (removed_count > 0).then(|| (format!("-{}", removed_count), removed_style));
+    (added, removed)
+}
+
+fn diff_variant_ladder(
+    prefix: Option<&StyledFragment>,
+    added: Option<StyledFragment>,
+    removed: Option<StyledFragment>,
+    icon_only_fallback: bool,
+) -> Vec<Vec<StyledFragment>> {
+    let prepend = |mut parts: Vec<StyledFragment>| -> Vec<StyledFragment> {
+        if let Some(p) = prefix {
+            parts.insert(0, p.clone());
+        }
+        parts
+    };
+
+    let mut variants = Vec::new();
+    match (&added, &removed) {
+        (Some(a), Some(r)) => {
+            variants.push(prepend(vec![a.clone(), r.clone()]));
+            variants.push(prepend(vec![a.clone()]));
+            variants.push(prepend(vec![r.clone()]));
+        }
+        (Some(a), None) => variants.push(prepend(vec![a.clone()])),
+        (None, Some(r)) => variants.push(prepend(vec![r.clone()])),
+        (None, None) => {}
+    }
+    if icon_only_fallback && let Some(p) = prefix {
+        variants.push(vec![p.clone()]);
+    }
+    variants
+}
+
+struct SidebarListSetup {
+    now_secs: u64,
+    pane_suffixes: Vec<String>,
+    selected_idx: Option<usize>,
+}
+
+fn sidebar_list_setup(app: &SidebarApp) -> SidebarListSetup {
+    SidebarListSetup {
+        now_secs: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+        pane_suffixes: compute_pane_suffixes(&app.agents),
+        selected_idx: app.list_state.selected(),
+    }
+}
+
+fn build_row_contexts<'a>(app: &'a SidebarApp, setup: &SidebarListSetup) -> Vec<RowContext<'a>> {
+    app.agents
+        .iter()
+        .enumerate()
+        .map(|(idx, agent)| {
+            RowContext::build(
+                app,
+                agent,
+                idx,
+                &setup.pane_suffixes,
+                setup.now_secs,
+                setup.selected_idx,
+            )
+        })
+        .collect()
+}
+
+fn apply_selection_bg(spans: &mut [Span<'static>], bg: Color) {
+    for span in spans {
+        if span.style.bg.is_none() {
+            span.style = span.style.bg(bg);
+        }
+    }
+}
+
+/// Format GitHub check status for sidebar display, fitting within `available_width`.
+pub(crate) fn format_sidebar_check_status(
+    summary: Option<&crate::github::CheckSummary>,
     palette: &ThemePalette,
     is_stale: bool,
     spinner_frame: u8,
     available_width: usize,
 ) -> (Vec<(String, Style)>, usize) {
-    let Some(pr) = pr else {
+    let Some(summary) = summary else {
         return (Vec::new(), 0);
     };
-    let Some(checks) = pr.checks.as_ref() else {
-        return (Vec::new(), 0);
-    };
+    let checks = &summary.state;
 
     let check_icons = crate::nerdfont::check_icons();
     let (icon, color, counts) = match checks {
@@ -80,10 +181,10 @@ pub(crate) fn format_sidebar_pr_status(
     };
     let style = if is_stale {
         Style::default()
-            .fg(palette.dimmed)
+            .fg(stale_color(palette, is_stale, color))
             .add_modifier(Modifier::DIM)
     } else {
-        Style::default().fg(color)
+        Style::default().fg(stale_color(palette, is_stale, color))
     };
     let full = counts
         .map(|(passed, total)| {
@@ -125,22 +226,7 @@ pub(crate) fn format_sidebar_git_stats(
 
     let icons = crate::nerdfont::git_icons();
 
-    // When stale, force all colors to dimmed
-    let success = if is_stale {
-        palette.dimmed
-    } else {
-        palette.success
-    };
-    let danger = if is_stale {
-        palette.dimmed
-    } else {
-        palette.danger
-    };
-    let accent = if is_stale {
-        palette.dimmed
-    } else {
-        palette.accent
-    };
+    let colors = git_diff_colors(palette, is_stale);
 
     let has_committed = status.lines_added > 0 || status.lines_removed > 0;
     let has_uncommitted =
@@ -155,39 +241,27 @@ pub(crate) fn format_sidebar_git_stats(
         return (vec![], 0);
     }
 
-    // Width of a set of spans: text widths + a single space between each pair.
-    let calc_width = |spans: &[(String, Style)]| -> usize {
-        if spans.is_empty() {
-            return 0;
-        }
-        spans.iter().map(|(s, _)| display_width(s)).sum::<usize>() + spans.len() - 1
-    };
-
     // Build rebase indicator (shown first, highest priority)
     let mut rebase_spans: Vec<(String, Style)> = Vec::new();
     if status.is_rebasing {
-        let rebase_color = if is_stale {
-            palette.dimmed
-        } else {
-            palette.warning
-        };
+        let rebase_color = stale_color(palette, is_stale, palette.warning);
         rebase_spans.push((icons.rebase.to_string(), Style::default().fg(rebase_color)));
     }
 
     // Build uncommitted spans (bright, with diff icon)
     let mut uncommitted_spans: Vec<(String, Style)> = Vec::new();
     if has_uncommitted {
-        uncommitted_spans.push((icons.diff.to_string(), Style::default().fg(accent)));
+        uncommitted_spans.push((icons.diff.to_string(), Style::default().fg(colors.accent)));
         if status.uncommitted_added > 0 {
             uncommitted_spans.push((
                 format!("+{}", status.uncommitted_added),
-                Style::default().fg(success),
+                Style::default().fg(colors.success),
             ));
         }
         if status.uncommitted_removed > 0 {
             uncommitted_spans.push((
                 format!("-{}", status.uncommitted_removed),
-                Style::default().fg(danger),
+                Style::default().fg(colors.danger),
             ));
         }
     }
@@ -198,30 +272,20 @@ pub(crate) fn format_sidebar_git_stats(
         if status.lines_added > 0 {
             committed_spans.push((
                 format!("+{}", status.lines_added),
-                Style::default().fg(success).add_modifier(Modifier::DIM),
+                Style::default()
+                    .fg(colors.success)
+                    .add_modifier(Modifier::DIM),
             ));
         }
         if status.lines_removed > 0 {
             committed_spans.push((
                 format!("-{}", status.lines_removed),
-                Style::default().fg(danger).add_modifier(Modifier::DIM),
+                Style::default()
+                    .fg(colors.danger)
+                    .add_modifier(Modifier::DIM),
             ));
         }
     }
-
-    // Insert a single space between adjacent spans (no trailing space).
-    let interleave = |spans: Vec<(String, Style)>| -> Vec<(String, Style)> {
-        let mut out: Vec<(String, Style)> = Vec::with_capacity(spans.len() * 2);
-        let mut first = true;
-        for span in spans {
-            if !first {
-                out.push((" ".to_string(), Style::default()));
-            }
-            first = false;
-            out.push(span);
-        }
-        out
-    };
 
     // Try variants in priority order: full > drop committed > drop uncommitted > rebase only.
     let candidates: Vec<Vec<(String, Style)>> = vec![
@@ -240,9 +304,9 @@ pub(crate) fn format_sidebar_git_stats(
     ];
 
     for spans in candidates {
-        let width = calc_width(&spans);
+        let width = interleaved_width(&spans);
         if width > 0 && width <= available_width {
-            return (interleave(spans), width);
+            return (interleave_spans(spans), width);
         }
     }
     (vec![], 0)
@@ -313,36 +377,17 @@ pub(crate) fn format_committed_spans(
         return (Vec::new(), 0);
     }
 
-    let success = if is_stale {
-        palette.dimmed
-    } else {
-        palette.success
-    };
-    let danger = if is_stale {
-        palette.dimmed
-    } else {
-        palette.danger
-    };
-    let style_a = Style::default().fg(success).add_modifier(Modifier::DIM);
-    let style_r = Style::default().fg(danger).add_modifier(Modifier::DIM);
+    let colors = git_diff_colors(palette, is_stale);
+    let style_a = Style::default()
+        .fg(colors.success)
+        .add_modifier(Modifier::DIM);
+    let style_r = Style::default()
+        .fg(colors.danger)
+        .add_modifier(Modifier::DIM);
+    let (added, removed) =
+        added_removed_fragments(status.lines_added, status.lines_removed, style_a, style_r);
 
-    let added = (status.lines_added > 0).then(|| (format!("+{}", status.lines_added), style_a));
-    let removed =
-        (status.lines_removed > 0).then(|| (format!("-{}", status.lines_removed), style_r));
-
-    let mut variants: Vec<Vec<(String, Style)>> = Vec::new();
-    match (&added, &removed) {
-        (Some(a), Some(r)) => {
-            variants.push(vec![a.clone(), r.clone()]);
-            variants.push(vec![a.clone()]);
-            variants.push(vec![r.clone()]);
-        }
-        (Some(a), None) => variants.push(vec![a.clone()]),
-        (None, Some(r)) => variants.push(vec![r.clone()]),
-        (None, None) => {}
-    }
-
-    pick_fitting_variant(variants, max_width)
+    pick_fitting_variant(diff_variant_ladder(None, added, removed, false), max_width)
 }
 
 /// Format the uncommitted/diff segment with self-fitting.
@@ -365,50 +410,19 @@ pub(crate) fn format_uncommitted_spans(
     }
 
     let icons = crate::nerdfont::git_icons();
-    let success = if is_stale {
-        palette.dimmed
-    } else {
-        palette.success
-    };
-    let danger = if is_stale {
-        palette.dimmed
-    } else {
-        palette.danger
-    };
-    let accent = if is_stale {
-        palette.dimmed
-    } else {
-        palette.accent
-    };
+    let colors = git_diff_colors(palette, is_stale);
+    let icon = (icons.diff.to_string(), Style::default().fg(colors.accent));
+    let (added, removed) = added_removed_fragments(
+        status.uncommitted_added,
+        status.uncommitted_removed,
+        Style::default().fg(colors.success),
+        Style::default().fg(colors.danger),
+    );
 
-    let icon = (icons.diff.to_string(), Style::default().fg(accent));
-    let added = (status.uncommitted_added > 0).then(|| {
-        (
-            format!("+{}", status.uncommitted_added),
-            Style::default().fg(success),
-        )
-    });
-    let removed = (status.uncommitted_removed > 0).then(|| {
-        (
-            format!("-{}", status.uncommitted_removed),
-            Style::default().fg(danger),
-        )
-    });
-
-    let mut variants: Vec<Vec<(String, Style)>> = Vec::new();
-    match (&added, &removed) {
-        (Some(a), Some(r)) => {
-            variants.push(vec![icon.clone(), a.clone(), r.clone()]);
-            variants.push(vec![icon.clone(), a.clone()]);
-            variants.push(vec![icon.clone(), r.clone()]);
-        }
-        (Some(a), None) => variants.push(vec![icon.clone(), a.clone()]),
-        (None, Some(r)) => variants.push(vec![icon.clone(), r.clone()]),
-        (None, None) => {} // dirty but no line counts: fall through to icon-only
-    }
-    variants.push(vec![icon.clone()]);
-
-    pick_fitting_variant(variants, max_width)
+    pick_fitting_variant(
+        diff_variant_ladder(Some(&icon), added, removed, true),
+        max_width,
+    )
 }
 
 /// Format the rebase indicator with self-fitting.
@@ -425,11 +439,7 @@ pub(crate) fn format_rebase_spans(
         return (Vec::new(), 0);
     }
     let icons = crate::nerdfont::git_icons();
-    let color = if is_stale {
-        palette.dimmed
-    } else {
-        palette.warning
-    };
+    let color = stale_color(palette, is_stale, palette.warning);
     let icon = (icons.rebase.to_string(), Style::default().fg(color));
     pick_fitting_variant(vec![vec![icon]], max_width)
 }
@@ -440,6 +450,7 @@ pub fn render_sidebar(f: &mut Frame, app: &mut SidebarApp) {
 
     if app.position == crate::config::SidebarPosition::Top {
         render_horizontal_bar(f, app, area);
+        render_exit_confirmation(f, app);
         return;
     }
 
@@ -454,13 +465,81 @@ pub fn render_sidebar(f: &mut Frame, app: &mut SidebarApp) {
 
     let inner = block.inner(area);
     f.render_widget(block, area);
-    let list_area = render_template_error(f, app, inner);
+    let inner = render_template_error(f, app, inner);
+
+    let (list_area, filter_area) = if app.filter_mode == SidebarFilterMode::Session {
+        if inner.height > 1 {
+            let list = Rect::new(inner.x, inner.y, inner.width, inner.height - 1);
+            let filter = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
+            (list, Some(filter))
+        } else {
+            (inner, None)
+        }
+    } else {
+        (inner, None)
+    };
     app.list_area = list_area;
 
     match app.layout_mode {
         SidebarLayoutMode::Compact => render_compact_list(f, app, list_area),
         SidebarLayoutMode::Tiles => render_tile_list(f, app, list_area),
     }
+
+    if let Some(filter_rect) = filter_area {
+        let label = app
+            .host_session()
+            .map(|s| format!("[session: {}]", s))
+            .unwrap_or_else(|| "[session]".to_string());
+        let label = truncate_to_width(&label, filter_rect.width as usize);
+        let line = Line::from(Span::styled(
+            label,
+            Style::default()
+                .fg(app.palette.dimmed)
+                .add_modifier(Modifier::DIM),
+        ))
+        .alignment(Alignment::Center);
+        f.render_widget(line, filter_rect);
+    }
+
+    render_exit_confirmation(f, app);
+}
+
+fn render_exit_confirmation(f: &mut Frame, app: &SidebarApp) {
+    if !app.pending_exit {
+        return;
+    }
+
+    let terminal = f.area();
+    let width = 30.min(terminal.width);
+    let height = 3.min(terminal.height);
+    let area = Rect::new(
+        terminal.x + terminal.width.saturating_sub(width) / 2,
+        terminal.y + terminal.height.saturating_sub(height) / 2,
+        width,
+        height,
+    );
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(app.palette.help_border));
+    let text = Line::from(vec![
+        Span::styled(" Quit sidebar? ", Style::default().fg(app.palette.text)),
+        Span::styled(
+            "y",
+            Style::default()
+                .fg(app.palette.text)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("es / ", Style::default().fg(app.palette.dimmed)),
+        Span::styled(
+            "n",
+            Style::default()
+                .fg(app.palette.text)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("o", Style::default().fg(app.palette.dimmed)),
+    ]);
+    f.render_widget(Clear, area);
+    f.render_widget(Paragraph::new(text).block(block), area);
 }
 
 fn render_template_error(f: &mut Frame, app: &SidebarApp, area: Rect) -> Rect {
@@ -519,12 +598,7 @@ fn render_horizontal_bar(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
         return;
     }
 
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let pane_suffixes = compute_pane_suffixes(&app.agents);
-    let selected_idx = app.list_state.selected();
+    let setup = sidebar_list_setup(app);
     let top_templates: Vec<_> = app
         .templates
         .horizontal
@@ -550,7 +624,14 @@ fn render_horizontal_bar(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
     app.first_visible_agent_idx = start;
 
     for (idx, agent) in app.agents.iter().enumerate().skip(start) {
-        let ctx = RowContext::build(app, agent, idx, &pane_suffixes, now_secs, selected_idx);
+        let ctx = RowContext::build(
+            app,
+            agent,
+            idx,
+            &setup.pane_suffixes,
+            setup.now_secs,
+            setup.selected_idx,
+        );
         let available = max_x.saturating_sub(x) as usize;
         if available == 0 {
             break;
@@ -670,6 +751,20 @@ fn status_icon_extra_width(ctx: &RowContext<'_>) -> usize {
     }
 }
 
+fn truncate_to_width(s: &str, max_width: usize) -> String {
+    let mut out = String::new();
+    let mut width = 0;
+    for ch in s.chars() {
+        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(1);
+        if width + ch_width > max_width {
+            break;
+        }
+        out.push(ch);
+        width += ch_width;
+    }
+    out
+}
+
 /// Compact single-line-per-agent list (original layout).
 fn render_compact_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
     if app.agents.is_empty() {
@@ -677,23 +772,10 @@ fn render_compact_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
         return;
     }
 
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-
-    let pane_suffixes = compute_pane_suffixes(&app.agents);
-    let selected_idx = app.list_state.selected();
+    let setup = sidebar_list_setup(app);
     let template = app.templates.compact.clone();
     let width = area.width as usize;
-    let contexts: Vec<_> = app
-        .agents
-        .iter()
-        .enumerate()
-        .map(|(idx, agent)| {
-            RowContext::build(app, agent, idx, &pane_suffixes, now_secs, selected_idx)
-        })
-        .collect();
+    let contexts = build_row_contexts(app, &setup);
     let status_icon_width = contexts
         .iter()
         .map(|ctx| ctx.natural_width(TokenId::StatusIcon))
@@ -710,11 +792,7 @@ fn render_compact_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
             // Post-pass: apply selection background where the template has
             // not already supplied an explicit user `bg=`.
             if ctx.is_selected {
-                for span in &mut spans {
-                    if span.style.bg.is_none() {
-                        span.style = span.style.bg(app.palette.highlight_row_bg);
-                    }
-                }
+                apply_selection_bg(&mut spans, app.palette.highlight_row_bg);
             }
 
             ListItem::new(Line::from(spans))
@@ -733,15 +811,10 @@ fn render_tile_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
         return;
     }
 
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    let setup = sidebar_list_setup(app);
 
     let sep_width = area.width as usize;
-    let selected_idx = app.list_state.selected();
     let agent_count = app.agents.len();
-    let pane_suffixes = compute_pane_suffixes(&app.agents);
     let tile_templates: Vec<_> = app.templates.tiles.clone();
     let body_width = (area.width as usize).saturating_sub(6); // stripe(2) + icon(2) + gap(1) + right margin(1)
 
@@ -752,7 +825,14 @@ fn render_tile_list(f: &mut Frame, app: &mut SidebarApp, area: Rect) {
         .iter()
         .enumerate()
         .map(|(idx, agent)| {
-            let ctx = RowContext::build(app, agent, idx, &pane_suffixes, now_secs, selected_idx);
+            let ctx = RowContext::build(
+                app,
+                agent,
+                idx,
+                &setup.pane_suffixes,
+                setup.now_secs,
+                setup.selected_idx,
+            );
 
             // Stripe color on all lines; stale forces dimmed
             let stripe_color = if ctx.is_stale {
@@ -986,6 +1066,27 @@ mod tests {
     use crate::command::sidebar::app::TemplateError;
 
     #[test]
+    fn render_sidebar_shows_exit_confirmation() {
+        let backend = TestBackend::new(34, 5);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = SidebarApp::test_with_template_error(TemplateError {
+            location: String::new(),
+            message: String::new(),
+        });
+        app.template_error = None;
+        app.pending_exit = true;
+
+        terminal.draw(|f| render_sidebar(f, &mut app)).unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let text = (0..5)
+            .flat_map(|y| (0..34).map(move |x| buffer[(x, y)].symbol()))
+            .collect::<String>();
+        assert!(text.contains("Quit sidebar?"));
+        assert!(text.contains("yes / no"));
+    }
+
+    #[test]
     fn render_sidebar_shows_template_error_warning() {
         let backend = TestBackend::new(30, 6);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -993,6 +1094,7 @@ mod tests {
             location: "tiles[0]".to_string(),
             message: "unknown token 'pr_status' at column 1".to_string(),
         });
+        app.filter_mode = super::SidebarFilterMode::None;
 
         terminal.draw(|f| render_sidebar(f, &mut app)).unwrap();
 

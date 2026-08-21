@@ -9,6 +9,7 @@ use std::path::PathBuf;
 pub struct WindowTarget {
     pub full_name: String,
     pub parent_session: Option<String>,
+    pub window_id: Option<String>,
 }
 
 impl WindowTarget {
@@ -16,12 +17,36 @@ impl WindowTarget {
         Self {
             full_name,
             parent_session,
+            window_id: None,
+        }
+    }
+
+    pub fn with_id(full_name: String, parent_session: Option<String>, window_id: String) -> Self {
+        Self {
+            full_name,
+            parent_session,
+            window_id: Some(window_id),
         }
     }
 
     pub fn parent_session(&self) -> Option<&str> {
         self.parent_session.as_deref()
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedWindowTarget {
+    pub target: WindowTarget,
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowOwnershipRecord {
+    pub window_id: String,
+    pub window_name: String,
+    pub session_name: String,
+    pub token: Option<String>,
+    pub pane_path: PathBuf,
 }
 
 /// How (if at all) to resume an existing agent conversation when launching.
@@ -63,6 +88,12 @@ pub struct AgentPane {
     /// Stable window ID (e.g., @42 in tmux). Empty when not yet resolved.
     #[serde(default)]
     pub window_id: String,
+    /// Window index as shown in the multiplexer's window list (e.g., 3 for
+    /// tmux window `3:wm-feature-auth`). Refreshed from the live tmux poll
+    /// because indexes change on renumber/move. `None` on backends without
+    /// window indexes.
+    #[serde(default)]
+    pub window_index: Option<u32>,
     /// Working directory path of the pane
     pub path: PathBuf,
     /// Pane title (set by Claude Code to show session summary)
@@ -215,4 +246,10 @@ pub struct LivePaneInfo {
 
     /// Window name
     pub window: Option<String>,
+
+    /// Stable session ID for backends that expose one.
+    pub session_id: Option<String>,
+
+    /// Stable window ID for backends that expose one.
+    pub window_id: Option<String>,
 }
